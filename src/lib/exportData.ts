@@ -1,4 +1,6 @@
+import { formatTargetRange, roleLabel } from '@/lib/setTargets';
 import type { LiftFlowStateSnapshot, WorkoutSetType } from '@/context/ActiveWorkoutContext';
+import { backupFingerprint, backupManifest } from '@/lib/backupManifest';
 import { STORAGE_VERSION } from '@/storage/liftflowStorageCore';
 
 function csvCell(value: unknown) {
@@ -19,6 +21,9 @@ export function buildLiftFlowBackup(snapshot: LiftFlowStateSnapshot) {
     {
       version: STORAGE_VERSION,
       app: 'LiftFlow',
+      kind: 'full-backup',
+      manifest: backupManifest(snapshot),
+      fingerprint: backupFingerprint(snapshot),
       exportedAt: Date.now(),
       ...snapshot,
     },
@@ -40,6 +45,10 @@ export function buildWorkoutHistoryCsv(snapshot: LiftFlowStateSnapshot) {
     'Superset ID',
     'Set Number',
     'Set Type',
+    'Set Role',
+    'Target Reps',
+    'Target RIR',
+    'Target RPE',
     'Weight Unit',
     'Weight / Added / Assistance',
     'Reps',
@@ -71,6 +80,10 @@ export function buildWorkoutHistoryCsv(snapshot: LiftFlowStateSnapshot) {
           exercise.supersetId ?? '',
           displaySetNumber,
           setTypeLabel(set.setType),
+          set.setRole ? roleLabel(set.setRole) : '',
+          formatTargetRange(set.targets?.reps),
+          formatTargetRange(set.targets?.rir),
+          set.targets?.rpe,
           snapshot.preferences.weightUnit,
           set.weight,
           set.reps,

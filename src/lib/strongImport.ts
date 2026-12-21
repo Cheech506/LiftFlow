@@ -1,4 +1,6 @@
 import type { ExerciseDefinition, ExerciseType } from '@/constants/exercises';
+import { explicitStrongEquipment, matchStrongExercise, normalizeStrongName, type StrongMatchCandidate } from '@/lib/strongExerciseMatching';
+import { createUuid } from '@/lib/ids';
 import type {
   CompletedWorkout,
   LiftFlowStateSnapshot,
@@ -35,6 +37,16 @@ type StrongExerciseSummary = {
   firstRowNumber: number;
 };
 
+export type StrongExerciseReview = {
+  key: string;
+  sourceName: string;
+  targetName: string;
+  status: 'matched' | 'new' | 'review';
+  candidates: StrongMatchCandidate[];
+  reason?: string;
+};
+export type StrongMatchChoices = Record<string, string | null>;
+
 export type StrongImportPreview = {
   sourceRows: number;
   setRows: number;
@@ -45,6 +57,8 @@ export type StrongImportPreview = {
   duplicateWorkouts: number;
   exercisesMatched: number;
   exercisesToCreate: number;
+  exerciseReviews: StrongExerciseReview[];
+  unresolvedMatches: number;
   earliestWorkoutAt?: number;
   latestWorkoutAt?: number;
   warnings: string[];
@@ -152,7 +166,7 @@ function parseStrongDate(value: string): number | undefined {
     Number(second),
   );
   const timestamp = date.getTime();
-  return Number.isFinite(timestamp) ? timestamp : undefined;
+  return Number.isFinite(timestamp) && date.getFullYear() === Number(year) && date.getMonth() + 1 === Number(month) && date.getDate() === Number(day) && Number(hour) <= 23 && Number(minute) <= 59 && Number(second) <= 59 ? timestamp : undefined;
 }
 
 function parseDurationSeconds(value: string): number {
@@ -174,45 +188,32 @@ function positiveNumber(value: string): number | undefined {
   return parsed !== undefined && parsed > 0 ? parsed : undefined;
 }
 
-function normalizedName(value: string) {
-  return value
-    .toLowerCase()
-    .replace(/&/g, ' and ')
-    .replace(/[^a-z0-9]+/g, ' ')
-    .trim()
-    .replace(/\s+/g, ' ');
-}
-
-function splitStrongExerciseName(value: string) {
-  const trimmed = value.trim();
-  const match = trimmed.match(/^(.*?)\s*\(([^)]+)\)\s*$/);
-  return {
-    base: (match?.[1] ?? trimmed).trim(),
-    qualifier: match?.[2]?.trim() ?? '',
-  };
-}
+const normalizedName = normalizeStrongName;
 
 function inferEquipment(name: string) {
   const normalized = normalizedName(name);
-  if (normalized.includes('smith machine')) return 'Smith Machine';
+  const explicit = explicitStrongEquipment(name);
+  if (explicit.includes('smith machine')) return 'Smith Machine';
+  if (normalized.includes('assisted')) return 'Assisted Machine';
   if (normalized.includes('dumbbell')) return 'Dumbbell';
   if (normalized.includes('barbell')) return 'Barbell';
   if (normalized.includes('cable') || normalized.includes('pulldown') || normalized.includes('pushdown')) return 'Cable';
   if (normalized.includes('plate loaded')) return 'Plate Loaded';
   if (normalized.includes('machine') || normalized.includes('leg extension') || normalized.includes('leg curl')) return 'Machine';
   if (normalized.includes('landmine')) return 'Landmine';
-  if (normalized.includes('assisted')) return 'Assisted Machine';
-  if (isBodyweightName(normalized)) return 'Bodyweight';
+  if (explicit.includes('kettlebell')) return 'Kettlebell';
+  if (explicit.includes('bodyweight')) return 'Bodyweight';
+  if (isBodyweightName(normalized) || /\b(pullups?|chin ups?|chinups?)\b/.test(normalized)) return 'Bodyweight';
   return 'Other';
 }
 
 function inferPrimaryMuscle(name: string) {
   const normalized = normalizedName(name);
+  if (/leg curl|rdl|stiff leg|good morning|hamstring/.test(normalized)) return 'Hamstrings';
   if (/bicep|bi cep|curl/.test(normalized)) return 'Biceps';
   if (/tricep|tri cep|pushdown|jm press/.test(normalized)) return 'Triceps';
   if (/bench|chest|fly|push up/.test(normalized)) return 'Chest';
   if (/lateral raise|rear delt|shoulder|overhead press|upright row/.test(normalized)) return 'Shoulders';
-  if (/leg curl|rdl|stiff leg|good morning|hamstring/.test(normalized)) return 'Hamstrings';
   if (/pulldown|row|pull up|back extension|deadlift/.test(normalized)) return 'Back';
   if (/leg extension|leg press|squat|sissy|bulgarian/.test(normalized)) return 'Quadriceps';
   if (/calf/.test(normalized)) return 'Calves';
@@ -231,8 +232,12 @@ function inferExerciseType(summary: StrongExerciseSummary): ExerciseType {
   if (summary.rows.some((row) => (positiveNumber(row.Distance) ?? 0) > 0)) return 'Distance & Duration';
   if (summary.rows.some((row) => (positiveNumber(row.Seconds) ?? 0) > 0)) return 'Duration';
   if (normalized.includes('assisted')) return 'Assisted Bodyweight';
-  if (isBodyweightName(normalized)) return 'Bodyweight & Reps';
-  if (summary.rows.some((row) => (positiveNumber(row.Weight) ?? 0) > 0)) return 'Weight & Reps';
+  const hasWeight = summary.rows.some((row) => (positiveNumber(row.Weight) ?? 0) > 0);
+  const explicitEquipment = explicitStrongEquipment(summary.name);
+  const weightedBodyweight = /\b(pull ups?|pullups?|push ups?|pushups?|dips?|chin ups?|chinups?)\b/.test(normalized);
+  if (weightedBodyweight && (hasWeight || normalized.includes('weighted'))) return 'Bodyweight + Added Weight';
+  if (hasWeight || explicitEquipment.some((item) => item !== 'bodyweight')) return 'Weight & Reps';
+  if (isBodyweightName(normalized) || weightedBodyweight || explicitEquipment.includes('bodyweight')) return 'Bodyweight & Reps';
   if (/press|curl|row|squat|raise|extension|deadlift|pulldown|pushdown|fly|morning/.test(normalized)) {
     return 'Weight & Reps';
   }
@@ -250,49 +255,6 @@ function roundedMedian(values: Array<number | undefined>, fallback?: number) {
   const valid = values.filter((value): value is number => value !== undefined && Number.isFinite(value));
   const result = median(valid);
   return result === undefined ? fallback : Math.round(result * 100) / 100;
-}
-
-function findExistingDefinition(name: string, definitions: ExerciseDefinition[]) {
-  const strongParts = splitStrongExerciseName(name);
-  const strongExact = normalizedName(name);
-  const strongBase = normalizedName(strongParts.base);
-  const strongEquipment = inferEquipment(name);
-
-  const exact = definitions.find((definition) =>
-    [definition.name, ...(definition.previousNames ?? [])]
-      .some((candidate) => normalizedName(candidate) === strongExact),
-  );
-  if (exact) return exact;
-
-  const qualifier = normalizedName(strongParts.qualifier);
-  const pureEquipmentQualifiers = new Set([
-    'barbell',
-    'dumbbell',
-    'cable',
-    'machine',
-    'smith machine',
-    'bodyweight',
-    'plate loaded',
-  ]);
-  if (qualifier && !pureEquipmentQualifiers.has(qualifier)) return undefined;
-
-  const baseCandidates = definitions.filter((definition) => {
-    const aliases = [definition.name, ...(definition.previousNames ?? [])];
-    return aliases.some((candidate) => normalizedName(splitStrongExerciseName(candidate).base) === strongBase);
-  });
-  const compatibleCandidates = baseCandidates.filter((candidate) => {
-    const existingEquipment = normalizedName(candidate.equipment);
-    return strongEquipment === 'Other' ||
-      existingEquipment === normalizedName(strongEquipment) ||
-      (strongEquipment === 'Bodyweight' && candidate.exerciseType === 'Bodyweight & Reps');
-  });
-  const unqualifiedCandidates = compatibleCandidates.filter((candidate) =>
-    [candidate.name, ...(candidate.previousNames ?? [])]
-      .some((alias) => normalizedName(alias) === strongBase),
-  );
-  if (unqualifiedCandidates.length === 1) return unqualifiedCandidates[0];
-  if (compatibleCandidates.length === 1) return compatibleCandidates[0];
-  return undefined;
 }
 
 function stableHash(value: string) {
@@ -423,10 +385,10 @@ function groupByWorkout(records: CsvRecord[]) {
   return Array.from(groups.values());
 }
 
-export function prepareStrongImport(csvText: string, snapshot: LiftFlowStateSnapshot): StrongImportPlan {
+export function prepareStrongImport(csvText: string, snapshot: LiftFlowStateSnapshot, choices: StrongMatchChoices = {}): StrongImportPlan {
   const records = readStrongRows(csvText);
   const importedAt = Date.now();
-  const batchId = `strong-${importedAt}-${stableHash(String(records.length))}`;
+  const batchId = `strong-${importedAt}-${createUuid()}`;
   const warnings: string[] = [];
   const validRows: CsvRecord[] = [];
   let invalidRows = 0;
@@ -442,58 +404,12 @@ export function prepareStrongImport(csvText: string, snapshot: LiftFlowStateSnap
   const setRows = validRows.filter((row) => row['Set Order'].toLowerCase() !== 'rest timer');
   const restRows = validRows.filter((row) => row['Set Order'].toLowerCase() === 'rest timer');
 
-  const exerciseMap = new Map<string, StrongExerciseSummary>();
-  validRows.forEach((row) => {
-    const key = normalizedName(row['Exercise Name']);
-    const existing = exerciseMap.get(key) ?? {
-      name: row['Exercise Name'].trim(),
-      rows: [],
-      restRows: [],
-      firstRowNumber: row.__rowNumber,
-    };
-    if (row['Set Order'].toLowerCase() === 'rest timer') existing.restRows.push(row);
-    else existing.rows.push(row);
-    exerciseMap.set(key, existing);
-  });
-
-  const definitions = snapshot.exercises.map((exercise) => ({ ...exercise }));
-  const definitionByStrongName = new Map<string, ExerciseDefinition>();
-  const createdExerciseIds: string[] = [];
-  let exercisesMatched = 0;
-  let exercisesToCreate = 0;
-
-  Array.from(exerciseMap.values())
-    .sort((left, right) => left.firstRowNumber - right.firstRowNumber)
-    .forEach((summary) => {
-      const existing = findExistingDefinition(summary.name, definitions);
-      if (existing) {
-        definitionByStrongName.set(normalizedName(summary.name), existing);
-        exercisesMatched += 1;
-        return;
-      }
-      const created = createDefinition(summary, batchId, snapshot.restTimerSettings.defaultSeconds);
-      let id = created.id;
-      let suffix = 2;
-      while (definitions.some((definition) => definition.id === id)) {
-        id = `${created.id}-${suffix}`;
-        suffix += 1;
-      }
-      const unique = { ...created, id };
-      definitions.push(unique);
-      definitionByStrongName.set(normalizedName(summary.name), unique);
-      createdExerciseIds.push(unique.id);
-      exercisesToCreate += 1;
-    });
-
-  const existingDuplicateKeys = new Set(
-    snapshot.completedWorkouts.map((workout) => workoutDuplicateKey(workout.startedAt, workout.name)),
-  );
-  const existingFingerprints = new Set(
-    snapshot.completedWorkouts
-      .map((workout) => workout.importFingerprint)
-      .filter((fingerprint): fingerprint is string => Boolean(fingerprint)),
-  );
-
+  // First identify genuinely new, valid sessions. Duplicate/invalid sessions
+  // must not create orphan exercise definitions or resurrect deleted history.
+  const allHistory = [...snapshot.completedWorkouts, ...snapshot.deletedWorkouts];
+  const existingDuplicateKeys = new Set(allHistory.map((workout) => workoutDuplicateKey(workout.startedAt, workout.name)));
+  const existingFingerprints = new Set(allHistory.map((workout) => workout.importFingerprint).filter(Boolean));
+  const accepted: { rows: CsvRecord[]; startedAt: number; fingerprint: string }[] = [];
   const importedWorkouts: CompletedWorkout[] = [];
   const importedWorkoutIds: string[] = [];
   let duplicateWorkouts = 0;
@@ -501,32 +417,103 @@ export function prepareStrongImport(csvText: string, snapshot: LiftFlowStateSnap
   let workoutsFound = 0;
   let earliestWorkoutAt: number | undefined;
   let latestWorkoutAt: number | undefined;
-
-  groupByWorkout(validRows).forEach((workoutRows) => {
-    const first = workoutRows[0];
-    const actualSetRows = workoutRows.filter((row) => row['Set Order'].toLowerCase() !== 'rest timer');
-    if (actualSetRows.length === 0) return;
+  groupByWorkout(validRows).forEach((rows) => {
+    const first = rows[0];
+    const sets = rows.filter((row) => row['Set Order'].toLowerCase() !== 'rest timer');
+    if (!sets.length) return;
     workoutsFound += 1;
     const startedAt = parseStrongDate(first.Date);
     if (startedAt === undefined) {
-      invalidRows += actualSetRows.length;
+      invalidRows += sets.length;
       warnings.push(`Skipped ${first['Workout Name']} because its date could not be read: ${first.Date}.`);
       return;
     }
     const duplicateKey = workoutDuplicateKey(startedAt, first['Workout Name']);
-    const fingerprint = rawWorkoutFingerprint(workoutRows);
+    const fingerprint = rawWorkoutFingerprint(rows);
     if (existingDuplicateKeys.has(duplicateKey) || existingFingerprints.has(fingerprint)) {
       duplicateWorkouts += 1;
       return;
     }
+    existingDuplicateKeys.add(duplicateKey);
+    existingFingerprints.add(fingerprint);
+    accepted.push({ rows, startedAt, fingerprint });
+  });
 
+  const exerciseMap = new Map<string, StrongExerciseSummary>();
+  accepted.flatMap((item) => item.rows).forEach((row) => {
+    const key = normalizedName(row['Exercise Name']);
+    const existing = exerciseMap.get(key) ?? {
+      name: row['Exercise Name'].trim(), rows: [], restRows: [], firstRowNumber: row.__rowNumber,
+    };
+    if (row['Set Order'].toLowerCase() === 'rest timer') existing.restRows.push(row);
+    else existing.rows.push(row);
+    exerciseMap.set(key, existing);
+  });
+
+  const definitions = [...snapshot.exercises];
+  const definitionByStrongName = new Map<string, ExerciseDefinition>();
+  const createdExerciseIds: string[] = [];
+  const exerciseReviews: StrongExerciseReview[] = [];
+  let exercisesMatched = 0;
+  let unresolvedMatches = 0;
+  Array.from(exerciseMap.values())
+    .filter((summary) => summary.rows.length > 0)
+    .sort((left, right) => left.firstRowNumber - right.firstRowNumber)
+    .forEach((summary) => {
+      const key = normalizedName(summary.name);
+      const type = inferExerciseType(summary);
+      const match = matchStrongExercise(summary.name, type, inferEquipment(summary.name), definitions);
+      const chosen = Object.hasOwn(choices, key) ? choices[key] : undefined;
+      const chosenDefinition = chosen && match.candidates.some((candidate) => candidate.id === chosen)
+        ? definitions.find((definition) => definition.id === chosen) : undefined;
+      const existing = chosen === null ? undefined : chosenDefinition ?? (chosen === undefined ? match.definition : undefined);
+      const unresolved = !existing && chosen !== null && (match.candidates.length > 0 || chosen !== undefined);
+      if (existing) {
+        definitionByStrongName.set(key, existing);
+        exercisesMatched += 1;
+        exerciseReviews.push({ key, sourceName: summary.name, targetName: existing.name, status: 'matched', candidates: match.candidates });
+        return;
+      }
+      // Incomplete reviews are preview-only. Committing them is prohibited.
+      if (unresolved) unresolvedMatches += 1;
+      const created = createDefinition(summary, batchId, snapshot.restTimerSettings.defaultSeconds);
+      let id = created.id;
+      let suffix = 2;
+      while (definitions.some((definition) => definition.id === id)) id = `${created.id}-${suffix++}`;
+      // Keep genuinely distinct same-name variants distinguishable throughout the
+      // app. Never rename or modify the existing definition or its saved plan.
+      let name = created.name;
+      if (definitions.some((definition) => normalizedName(definition.name) === normalizedName(name))) {
+        const label = type === 'Bodyweight + Added Weight' ? 'Weighted' : type;
+        name = `${created.name} (${label})`;
+        let number = 2;
+        while (definitions.some((definition) => normalizedName(definition.name) === normalizedName(name))) {
+          name = `${created.name} (${label} ${number++})`;
+        }
+      }
+      const unique = { ...created, id, name, previousNames: name !== created.name ? [created.name] : undefined };
+      definitions.push(unique);
+      definitionByStrongName.set(key, unique);
+      createdExerciseIds.push(unique.id);
+      exerciseReviews.push({ key, sourceName: summary.name, targetName: name, status: unresolved ? 'review' : 'new',
+        candidates: match.candidates, reason: match.reason });
+    });
+
+  const usedWorkoutIds = new Set(allHistory.map((workout) => workout.id));
+  accepted.forEach(({ rows: workoutRows, startedAt, fingerprint }) => {
+    const first = workoutRows[0];
+    const actualSetRows = workoutRows.filter((row) => row['Set Order'].toLowerCase() !== 'rest timer');
     const exerciseGroups = new Map<string, CsvRecord[]>();
     actualSetRows.forEach((row) => {
       const key = normalizedName(row['Exercise Name']);
       exerciseGroups.set(key, [...(exerciseGroups.get(key) ?? []), row]);
     });
 
-    const workoutId = `strong-workout-${stableHash(`${first.Date}|${first['Workout Name']}`)}`;
+    const baseWorkoutId = `strong-workout-${stableHash(`${first.Date}|${first['Workout Name']}`)}`;
+    let workoutId = baseWorkoutId;
+    let suffix = 2;
+    while (usedWorkoutIds.has(workoutId)) workoutId = `${baseWorkoutId}-${suffix++}`;
+    usedWorkoutIds.add(workoutId);
     const exercises: WorkoutExercise[] = Array.from(exerciseGroups.entries()).map(([key, rows], exerciseIndex) => {
       const definition = definitionByStrongName.get(key);
       const exerciseType = definition?.exerciseType ?? inferExerciseType(exerciseMap.get(key) ?? {
@@ -564,14 +551,12 @@ export function prepareStrongImport(csvText: string, snapshot: LiftFlowStateSnap
     };
     importedWorkouts.push(workout);
     importedWorkoutIds.push(workout.id);
-    existingDuplicateKeys.add(duplicateKey);
-    existingFingerprints.add(fingerprint);
     earliestWorkoutAt = earliestWorkoutAt === undefined ? startedAt : Math.min(earliestWorkoutAt, startedAt);
     latestWorkoutAt = latestWorkoutAt === undefined ? startedAt : Math.max(latestWorkoutAt, startedAt);
   });
 
   if (restRows.length > 0) {
-    warnings.push(`${restRows.length} Strong rest-timer rows were used for exercise defaults and were not imported as workout sets.`);
+    warnings.push(`${restRows.length} Strong rest-timer rows were not imported as workout sets. Existing exercise rest defaults are unchanged.`);
   }
   if (suspiciousDurationWorkouts > 0) {
     warnings.push(`${suspiciousDurationWorkouts} workout${suspiciousDurationWorkouts === 1 ? '' : 's'} reported a duration over 6 hours. LiftFlow kept the workout date but excluded that duration from training-time totals.`);
@@ -590,7 +575,9 @@ export function prepareStrongImport(csvText: string, snapshot: LiftFlowStateSnap
       workoutsReady: importedWorkouts.length,
       duplicateWorkouts,
       exercisesMatched,
-      exercisesToCreate,
+      exercisesToCreate: createdExerciseIds.length,
+      exerciseReviews,
+      unresolvedMatches,
       earliestWorkoutAt,
       latestWorkoutAt,
       warnings,
@@ -628,8 +615,8 @@ export function getLastStrongImport(snapshot: LiftFlowStateSnapshot): LastStrong
 export function buildStrongRollback(snapshot: LiftFlowStateSnapshot): StrongRollbackPlan | null {
   const latest = getLastStrongImport(snapshot);
   if (!latest) return null;
-  const remainingWorkouts = snapshot.completedWorkouts.filter((workout) => workout.importBatchId !== latest.batchId);
-  const candidateExercises = snapshot.exercises.filter((exercise) => exercise.importBatchId === latest.batchId);
+  const remainingWorkouts = snapshot.completedWorkouts.filter((workout) => workout.importSource !== 'strong' || workout.importBatchId !== latest.batchId);
+  const candidateExercises = snapshot.exercises.filter((exercise) => exercise.importSource === 'strong' && exercise.importBatchId === latest.batchId);
   const retainedIds = new Set<string>();
   const isUsed = (definition: ExerciseDefinition) => {
     const names = new Set([definition.name, ...(definition.previousNames ?? [])].map(normalizedName));
@@ -638,13 +625,14 @@ export function buildStrongRollback(snapshot: LiftFlowStateSnapshot): StrongRoll
     return snapshot.templates.some((template) => template.exercises.some(exerciseMatches)) ||
       Boolean(snapshot.activeWorkout?.exercises.some(exerciseMatches)) ||
       snapshot.incompleteWorkouts.some((workout) => workout.exercises.some(exerciseMatches)) ||
-      remainingWorkouts.some((workout) => workout.exercises.some(exerciseMatches));
+      remainingWorkouts.some((workout) => workout.exercises.some(exerciseMatches)) ||
+      snapshot.deletedWorkouts.some((workout) => workout.exercises.some(exerciseMatches));
   };
   candidateExercises.forEach((exercise) => {
     if (isUsed(exercise)) retainedIds.add(exercise.id);
   });
   const nextExercises = snapshot.exercises.filter((exercise) =>
-    exercise.importBatchId !== latest.batchId || retainedIds.has(exercise.id),
+    exercise.importSource !== 'strong' || exercise.importBatchId !== latest.batchId || retainedIds.has(exercise.id),
   );
   return {
     batchId: latest.batchId,

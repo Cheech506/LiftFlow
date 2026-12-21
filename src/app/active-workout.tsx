@@ -1,7 +1,8 @@
+import { formatTargets, roleLabel, targetResult, type SetRole } from '@/lib/setTargets';
+import { performanceDelta } from '@/lib/previousPerformance';
 import { useRouter } from 'expo-router';
 import { useEffect, useMemo, useState } from 'react';
 import {
-  Alert,
   Keyboard,
   KeyboardAvoidingView,
   Modal,
@@ -20,6 +21,8 @@ import {
   NUMERIC_KEYBOARD_ACCESSORY_ID,
 } from '@/components/KeyboardAwareModal';
 import { PrimaryButton } from '@/components/PrimaryButton';
+import { WorkoutNumberInput } from '@/components/WorkoutNumberInput';
+import { confirmAction } from '@/lib/settingsDialogs';
 import { ExerciseDefinition } from '@/constants/exercises';
 import { colors, radius, spacing } from '@/constants/theme';
 import {
@@ -72,6 +75,7 @@ export default function ActiveWorkoutScreen() {
     totalSetCount,
     toggleSet,
     setSetType,
+    setSetRole,
     updateSetValue,
     updateSetEffort,
     copyPreviousSet,
@@ -101,6 +105,7 @@ export default function ActiveWorkoutScreen() {
     saveWorkoutForLater,
     discardWorkout,
     persistenceStatus,
+    syncState,
   } = useActiveWorkout();
 
   const [now, setNow] = useState(Date.now());
@@ -243,7 +248,12 @@ export default function ActiveWorkoutScreen() {
             selectTextOnFocus
             style={[styles.workoutName, styles.workoutNameInput]}
           />
-          <Text style={styles.elapsed}>{formatDuration(elapsed)}</Text>
+          <View style={styles.sessionSummary}>
+            <View style={styles.sessionStat}><Text style={styles.statLabel}>ELAPSED</Text><Text style={styles.statValue}>{formatDuration(elapsed)}</Text></View>
+            <View style={styles.sessionStat}><Text style={styles.statLabel}>SETS COMPLETE</Text><Text style={styles.statValue}>{completedSetCount}/{totalSetCount}</Text></View>
+            <View style={styles.sessionStat}><Text style={styles.statLabel}>EXERCISES</Text><Text style={styles.statValue}>{workout.exercises.length}</Text></View>
+          </View>
+          <View style={styles.progressTrack}><View style={[styles.progressFill, { width: `${totalSetCount ? 100 * completedSetCount / totalSetCount : 0}%` }]} /></View>
           <TextInput
             accessibilityLabel="Workout notes"
             value={workout.notes ?? ''}
@@ -254,7 +264,7 @@ export default function ActiveWorkoutScreen() {
             style={styles.workoutNotes}
           />
           <Text style={[styles.saveStatus, persistenceStatus === 'error' && styles.saveStatusError]}>
-            {persistenceStatus === 'saving' ? '↻ Saving on this device…' : persistenceStatus === 'error' ? '! Local save issue' : '✓ Saved on this device'}
+            {persistenceStatus === 'saving' ? 'Saving on this device…' : persistenceStatus === 'error' ? 'Local save issue — check Settings' : syncState.status === 'synced' ? '✓ Server connected · last sync confirmed' : syncState.status === 'syncing' ? 'Saved locally · synchronizing' : syncState.status === 'offline' ? 'Saved locally · offline' : syncState.status === 'conflict' ? 'Saved locally · resolve sync in Settings' : 'Saved locally · ' + syncState.status}
           </Text>
         </View>
 
@@ -269,6 +279,8 @@ export default function ActiveWorkoutScreen() {
             <ExerciseCard
               key={exercise.id}
               exercise={exercise}
+              weightUnit={preferences.weightUnit}
+              distanceUnit={preferences.distanceUnit}
               supersetLabel={exercise.supersetId ? supersetLabels.get(exercise.supersetId) : undefined}
               progress={progressByWorkoutExerciseId.get(exercise.id) ?? null}
               onToggle={(setId) => {
@@ -366,11 +378,11 @@ export default function ActiveWorkoutScreen() {
         }}
         onRemove={() => {
           if (!selectedExercise) return;
-          Alert.alert('Remove exercise?', `${selectedExercise.name} will only be removed from this active workout.`, [
-            { text: 'Cancel', style: 'cancel' },
-            { text: 'Remove', style: 'destructive', onPress: () => removeExercise(selectedExercise.id) },
-          ]);
-          setExerciseMenuId(null);
+          const target = selectedExercise;
+          void confirmAction('Remove exercise?', `${target.name} will only be removed from this active workout.`, 'Remove', true).then((confirmed) => {
+            if (confirmed) removeExercise(target.id);
+            setExerciseMenuId(null);
+          });
         }}
       />
 
@@ -382,6 +394,7 @@ export default function ActiveWorkoutScreen() {
         onSetType={(type) => {
           if (setMenu) setSetType(setMenu.exerciseId, setMenu.setId, type);
         }}
+        onSetRole={(role) => { if (setMenu) setSetRole(setMenu.exerciseId, setMenu.setId, role); }}
         onEffort={(mode, value) => {
           if (setMenu) updateSetEffort(setMenu.exerciseId, setMenu.setId, mode, value);
         }}
@@ -418,6 +431,7 @@ export default function ActiveWorkoutScreen() {
 
 function ExerciseCard({
   exercise,
+  weightUnit, distanceUnit,
   supersetLabel,
   progress,
   onToggle,
@@ -429,6 +443,8 @@ function ExerciseCard({
   onUpdateNotes,
 }: {
   exercise: WorkoutExercise;
+  weightUnit: 'lb' | 'kg';
+  distanceUnit: 'mi' | 'km';
   supersetLabel?: string;
   progress: ExerciseProgressSummary | null;
   onToggle: (setId: string) => void;
@@ -447,8 +463,7 @@ function ExerciseCard({
         <View style={styles.exerciseHeaderCopy}>
           {supersetLabel ? <Text style={styles.supersetBadge}>{supersetLabel}</Text> : null}
           <Text style={styles.exerciseName}>{exercise.name}</Text>
-          <Text style={styles.exerciseTracking}>{exercise.exerciseType}</Text>
-          <Text style={styles.exerciseNote}>Tap a set label for type, effort, move, and delete controls.</Text>
+          <Text style={styles.exerciseTracking}>{exercise.exerciseType} · {exercise.sets.filter((set) => set.completed).length}/{exercise.sets.length} sets</Text>
         </View>
         <Pressable accessibilityRole="button" accessibilityLabel={`Open ${exercise.name} actions`} onPress={onOpenMenu} hitSlop={12} style={({ pressed }) => pressed && styles.pressed}>
           <Text style={styles.menu}>•••</Text>
@@ -458,6 +473,7 @@ function ExerciseCard({
       <TextInput
         value={exercise.notes ?? ''}
         onChangeText={onUpdateNotes}
+        accessibilityLabel={`Notes for ${exercise.name}`}
         placeholder="Exercise notes"
         placeholderTextColor={colors.textMuted}
         multiline
@@ -472,7 +488,7 @@ function ExerciseCard({
             key={`${exercise.id}-header-${slotIndex}`}
             style={[styles.columnLabel, styles.valueColumn]}
           >
-            {slot?.label ?? ''}
+            {(slot?.label ?? '').replace('LB', weightUnit.toUpperCase()).replace('DIST', distanceUnit.toUpperCase())}
           </Text>
         ))}
         <Text style={[styles.columnLabel, styles.doneColumn]}>✓</Text>
@@ -485,16 +501,18 @@ function ExerciseCard({
           <View style={[styles.setRow, set.completed && styles.completedRow]}>
             <Pressable
               accessibilityRole="button"
-              accessibilityLabel={`Open controls for ${setTypeLabel(set.setType)} set`}
+              accessibilityLabel={`Open controls for ${set.setRole ? roleLabel(set.setRole) : setTypeLabel(set.setType)} set`}
               onPress={() => onOpenSet(set.id)}
               style={({ pressed }) => [styles.setTypeButton, styles.setColumn, pressed && styles.pressed]}
             >
-              <Text style={[styles.setNumber, (set.setType ?? 'normal') !== 'normal' && styles.specialSetNumber]}>{getSetLabel(exercise.sets, index)}</Text>
+              <Text style={[styles.setNumber, ((set.setType ?? 'normal') !== 'normal' || Boolean(set.setRole)) && styles.specialSetNumber]}>{getSetLabel(exercise.sets, index)}</Text>
             </Pressable>
-            <Pressable onPress={() => onCopyPrevious(set.id)} style={({ pressed }) => [styles.previousButton, styles.previousColumn, pressed && styles.previousButtonPressed]}>
-              <Text style={styles.previousText} numberOfLines={1}>
-                {formatPreviousMetrics(exercise.exerciseType, set)}
+            <Pressable accessibilityRole="button" accessibilityLabel={`Copy previous values for ${exercise.name} set ${index + 1}`} disabled={[set.previousWeight, set.previousReps, set.previousDurationSeconds, set.previousDistance].every(v => v === undefined)} onPress={() => onCopyPrevious(set.id)} style={({ pressed }) => [styles.previousButton, styles.previousColumn, pressed && styles.previousButtonPressed]}>
+              <Text style={styles.previousText}>
+                {[set.previousWeight, set.previousReps, set.previousDurationSeconds, set.previousDistance].every(v => v === undefined) ? '—' : formatPreviousMetrics(exercise.exerciseType, set).replace(/\blb\b/g, weightUnit).replace(/\bdistance\b/g, distanceUnit)}
               </Text>
+              {set.previousRir !== undefined || set.previousRpe !== undefined ? <Text style={styles.previousDetail}>{set.previousRir !== undefined ? `${set.previousRir} RIR` : `RPE ${set.previousRpe}`}</Text> : null}
+              {set.previousAt !== undefined ? <Text style={styles.previousDetail}>{new Date(set.previousAt).toLocaleDateString(undefined, { month: 'short', day: 'numeric' })}{set.previousMatch === 'unclassified' ? ' · untagged' : ''}</Text> : null}
             </Pressable>
             {getMetricSlots(exercise.exerciseType).map((slot, slotIndex) =>
               slot ? (
@@ -509,12 +527,12 @@ function ExerciseCard({
                 <View key={`${set.id}-empty-${slotIndex}`} style={styles.valueColumn} />
               ),
             )}
-            <Pressable accessibilityRole="checkbox" accessibilityState={{ checked: set.completed }} onPress={() => onToggle(set.id)} style={({ pressed }) => [styles.checkButton, styles.doneColumn, set.completed && styles.checkButtonComplete, pressed && styles.pressed]}>
+            <Pressable accessibilityRole="checkbox" accessibilityLabel={`Complete ${exercise.name} set ${index + 1}`} accessibilityState={{ checked: set.completed }} onPress={() => onToggle(set.id)} style={({ pressed }) => [styles.checkButton, styles.doneColumn, set.completed && styles.checkButtonComplete, pressed && styles.pressed]}>
               <Text style={set.completed ? styles.checkComplete : styles.checkEmpty}>{set.completed ? '✓' : ''}</Text>
             </Pressable>
           </View>
-          <Pressable onPress={() => onOpenSet(set.id)} style={({ pressed }) => [styles.setMetaRow, pressed && styles.pressed]}>
-            <Text style={styles.setMetaText}>{setTypeLabel(set.setType)}</Text>
+          <Pressable accessibilityRole="button" accessibilityLabel={`Set ${index + 1} effort and set type for ${exercise.name}`} onPress={() => onOpenSet(set.id)} style={({ pressed }) => [styles.setMetaRow, pressed && styles.pressed]}>
+            <Text style={styles.setMetaText}>{set.setRole ? roleLabel(set.setRole) : setTypeLabel(set.setType)}</Text>
             {prLabels.length > 0 ? (
               <View style={styles.prBadgeRow}>
                 {prLabels.map((label) => (
@@ -526,6 +544,8 @@ function ExerciseCard({
             ) : null}
             <Text style={styles.setMetaText}>{formatEffort(set)}</Text>
           </Pressable>
+          {formatTargets(set.targets) ? <Text style={styles.targetDetail}>Target: {formatTargets(set.targets)}{targetResult(set) ? ` · ${targetResult(set)}` : ''}</Text> : null}
+          {set.completed && set.setRole && set.previousMatch === 'role' && performanceDelta(set, { weight: set.previousWeight, reps: set.previousReps }, weightUnit) ? <Text style={styles.targetDetail}>vs previous {roleLabel(set.setRole).toLowerCase()}: {performanceDelta(set, { weight: set.previousWeight, reps: set.previousReps }, weightUnit)}</Text> : null}
         </View>
         );
       })}
@@ -538,56 +558,40 @@ function ExerciseCard({
 }
 
 function SetValueInput({ value, decimal = false, accessibilityLabel, onCommit }: { value?: number; decimal?: boolean; accessibilityLabel: string; onCommit: (value: number | undefined) => void }) {
-  const [text, setText] = useState(value === undefined ? '' : String(value));
-  useEffect(() => setText(value === undefined ? '' : String(value)), [value]);
-  const commit = () => {
-    const normalized = text.trim().replace(',', '.');
-    if (!normalized) return onCommit(undefined);
-    const parsed = decimal ? Number.parseFloat(normalized) : Number.parseInt(normalized, 10);
-    if (!Number.isFinite(parsed) || parsed < 0) return setText(value === undefined ? '' : String(value));
-    onCommit(parsed);
-    setText(String(parsed));
-  };
-  return (
-    <View style={[styles.valueBox, styles.valueColumn]}>
-      <TextInput
-        accessibilityLabel={accessibilityLabel}
-        value={text}
-        onChangeText={setText}
-        onBlur={commit}
-        onSubmitEditing={commit}
-        inputMode={decimal ? 'decimal' : 'numeric'}
-        keyboardType={decimal ? 'decimal-pad' : 'number-pad'}
-        inputAccessoryViewID={NUMERIC_KEYBOARD_ACCESSORY_ID}
-        returnKeyType="done"
-        selectTextOnFocus
-        placeholder="—"
-        placeholderTextColor={colors.textMuted}
-        style={styles.valueInput}
-      />
-    </View>
-  );
+  return <View style={[styles.valueBox, styles.valueColumn]}>
+    <WorkoutNumberInput value={value} decimal={decimal} accessibilityLabel={accessibilityLabel} onCommit={onCommit} style={styles.valueInput} />
+  </View>;
 }
 
 function ExercisePickerModal({ title, exercises, visible, disabledNames, onClose, onSelect }: { title: string; exercises: ExerciseDefinition[]; visible: boolean; disabledNames: string[]; onClose: () => void; onSelect: (exerciseId: string) => void }) {
+  const [search, setSearch] = useState('');
+  const [filter, setFilter] = useState<'all' | 'favorites' | 'custom'>('all');
+  useEffect(() => { if (!visible) { setSearch(''); setFilter('all'); } }, [visible]);
+  const normalized = search.trim().toLowerCase();
+  const filtered = exercises.filter((exercise) => (filter === 'all' || (filter === 'favorites' ? exercise.favorite : exercise.isCustom)) && (!normalized || `${exercise.name} ${exercise.primaryMuscle} ${exercise.equipment}`.toLowerCase().includes(normalized))).sort((a, b) => a.name.localeCompare(b.name));
   return (
     <Modal transparent visible={visible} animationType="fade" onRequestClose={onClose}>
       <View style={styles.modalBackdrop}>
         <View style={styles.modalCardLarge}>
           <Text style={styles.modalTitle}>{title}</Text>
-          <ScrollView style={styles.exercisePickerList}>
-            {exercises.map((exercise) => {
+          <TextInput accessibilityLabel="Search exercise library" value={search} onChangeText={setSearch} placeholder="Search name, muscle, equipment…" placeholderTextColor={colors.textMuted} style={styles.pickerSearch} />
+          <View style={styles.chipWrap}>
+            {(['all', 'favorites', 'custom'] as const).map((item) => <Pressable key={item} accessibilityRole="button" accessibilityState={{ selected: filter === item }} onPress={() => setFilter(item)} style={[styles.chip, filter === item && styles.chipActive]}><Text style={[styles.chipText, filter === item && styles.chipTextActive]}>{item === 'all' ? 'All' : item === 'favorites' ? 'Favorites' : 'My exercises'}</Text></Pressable>)}
+          </View>
+          <ScrollView style={styles.exercisePickerList} keyboardShouldPersistTaps="handled">
+            {filtered.map((exercise) => {
               const disabled = disabledNames.includes(exercise.name);
               return (
-                <Pressable key={exercise.id} disabled={disabled} onPress={() => onSelect(exercise.id)} style={({ pressed }) => [styles.pickerRow, disabled && styles.pickerRowAdded, pressed && styles.pressed]}>
+                <Pressable key={exercise.id} accessibilityRole="button" accessibilityLabel={`${disabled ? 'Already added' : title === 'Replace Exercise' ? 'Replace with' : 'Add'} ${exercise.name}`} accessibilityState={{ disabled }} disabled={disabled} onPress={() => onSelect(exercise.id)} style={({ pressed }) => [styles.pickerRow, disabled && styles.pickerRowAdded, pressed && styles.pressed]}>
                   <View style={styles.pickerCopy}>
                     <Text style={styles.pickerName}>{exercise.name}</Text>
                     <Text style={styles.pickerDetail}>{exercise.detail} · {exercise.exerciseType}</Text>
                   </View>
-                  <Text style={disabled ? styles.addedLabel : styles.addLabel}>{disabled ? 'In workout' : 'Select'}</Text>
+                  <Text style={disabled ? styles.addedLabel : styles.addLabel}>{disabled ? 'Added ✓' : title === 'Replace Exercise' ? 'Select' : '+ Add'}</Text>
                 </Pressable>
               );
             })}
+            {filtered.length === 0 ? <Text style={styles.modalBody}>No matching exercises.</Text> : null}
           </ScrollView>
           <PrimaryButton label="Done" onPress={onClose} variant="secondary" />
         </View>
@@ -682,20 +686,20 @@ function ExerciseActionsModal({ exercise, canMoveUp, canMoveDown, canSuperset, r
   );
 }
 
-function SetActionsModal({ exercise, set, preferredEffort, onClose, onSetType, onEffort, onMove, onDelete }: { exercise: WorkoutExercise | null; set: WorkoutSet | null; preferredEffort: EffortMode | 'none'; onClose: () => void; onSetType: (type: WorkoutSetType) => void; onEffort: (mode: EffortMode | null, value?: number) => void; onMove: (direction: 'up' | 'down') => void; onDelete: () => void }) {
+function SetActionsModal({ exercise, set, preferredEffort, onClose, onSetType, onSetRole, onEffort, onMove, onDelete }: { exercise: WorkoutExercise | null; set: WorkoutSet | null; preferredEffort: EffortMode | 'none'; onClose: () => void; onSetType: (type: WorkoutSetType) => void; onSetRole: (role?: SetRole) => void; onEffort: (mode: EffortMode | null, value?: number) => void; onMove: (direction: 'up' | 'down') => void; onDelete: () => void }) {
   const [effortMode, setEffortMode] = useState<EffortMode | null>(null);
   const [effortText, setEffortText] = useState('');
   useEffect(() => {
     if (set?.rpe !== undefined) { setEffortMode('rpe'); setEffortText(String(set.rpe)); }
     else if (set?.rir !== undefined) { setEffortMode('rir'); setEffortText(String(set.rir)); }
-    else if (preferredEffort === 'rpe') { setEffortMode('rpe'); setEffortText('8'); }
-    else if (preferredEffort === 'rir') { setEffortMode('rir'); setEffortText('2'); }
+    else if (preferredEffort === 'rpe') { setEffortMode('rpe'); setEffortText(''); }
+    else if (preferredEffort === 'rir') { setEffortMode('rir'); setEffortText(''); }
     else { setEffortMode(null); setEffortText(''); }
-  }, [preferredEffort, set]);
+  }, [preferredEffort, set?.id, set?.rpe, set?.rir]);
   const commitEffort = () => {
     if (!effortMode || !effortText.trim()) { onEffort(null); return; }
-    const value = Number.parseFloat(effortText.replace(',', '.'));
-    if (Number.isFinite(value)) onEffort(effortMode, value);
+    const value = Number(effortText.replace(',', '.'));
+    if (Number.isFinite(value) && value >= 0 && value <= 10) onEffort(effortMode, value);
   };
   const closeModal = () => {
     commitEffort();
@@ -750,11 +754,16 @@ function SetActionsModal({ exercise, set, preferredEffort, onClose, onSetType, o
                       </Pressable>
                     ))}
                   </View>
-                  <Text style={styles.controlLabel}>Effort</Text>
+                  {(set.setType ?? 'normal') === 'normal' ? <>
+                    <Text style={styles.controlLabel}>Set role</Text>
+                    <View style={styles.horizontalButtons}>{([undefined, 'top', 'backoff'] as const).map(role => <SmallAction key={role ?? 'working'} label={roleLabel(role)} active={set.setRole === role} onPress={() => onSetRole(role)} />)}</View>
+                  </> : null}
+                  {formatTargets(set.targets) ? <Text style={styles.modalBody}>Planned: {formatTargets(set.targets)}</Text> : null}
+                  <Text style={styles.controlLabel}>Actual effort</Text>
                   <View style={styles.horizontalButtons}>
                     <SmallAction label="None" active={effortMode === null} onPress={() => { setEffortMode(null); setEffortText(''); onEffort(null); }} />
-                    <SmallAction label="RPE" active={effortMode === 'rpe'} onPress={() => setEffortMode('rpe')} />
-                    <SmallAction label="RIR" active={effortMode === 'rir'} onPress={() => setEffortMode('rir')} />
+                    <SmallAction label="RPE" active={effortMode === 'rpe'} onPress={() => { if (effortMode !== 'rpe') setEffortText(''); setEffortMode('rpe'); }} />
+                    <SmallAction label="RIR" active={effortMode === 'rir'} onPress={() => { if (effortMode !== 'rir') setEffortText(''); setEffortMode('rir'); }} />
                   </View>
                   {effortMode ? (
                     <TextInput
@@ -816,12 +825,12 @@ function WorkoutDialog({ type, completedSetCount, totalSetCount, canUpdateTempla
           {type === 'finish' ? (
             <>
               <Text style={styles.modalTitle}>Finish workout?</Text>
-              <Text style={styles.modalBody}>{completedSetCount} of {totalSetCount} sets are complete.</Text>
+              <Text style={styles.modalBody}>{completedSetCount} of {totalSetCount} sets are complete. Your history records the session; the saved workout stays unchanged unless you choose to update it.</Text>
               <PrimaryButton label="Continue Workout" onPress={onCancel} variant="secondary" />
               {canUpdateTemplate ? (
                 <>
-                  <PrimaryButton label="Finish Without Updating Template" onPress={() => onFinish(false)} variant="secondary" />
-                  <PrimaryButton label="Finish & Update Template" onPress={() => onFinish(true)} />
+                  <PrimaryButton label="Finish Workout" onPress={() => onFinish(false)} />
+                  <PrimaryButton label="Finish & Update Saved Workout" onPress={() => onFinish(true)} variant="secondary" />
                 </>
               ) : <PrimaryButton label="Finish Workout" onPress={() => onFinish(false)} />}
             </>
@@ -834,6 +843,8 @@ function WorkoutDialog({ type, completedSetCount, totalSetCount, canUpdateTempla
 
 function getSetLabel(sets: WorkoutSet[], index: number) {
   const type = sets[index].setType ?? 'normal';
+  if (type === 'normal' && sets[index].setRole === 'top') return 'T';
+  if (type === 'normal' && sets[index].setRole === 'backoff') return 'B';
   if (type === 'warmup') return 'W';
   if (type === 'drop') return 'D';
   if (type === 'failure') return 'F';
@@ -848,7 +859,7 @@ function setTypeLabel(type: WorkoutSetType | undefined) {
 function formatEffort(set: WorkoutSet) {
   if (set.rpe !== undefined) return `RPE ${set.rpe}`;
   if (set.rir !== undefined) return `RIR ${set.rir}`;
-  return 'No effort recorded';
+  return '+ Effort';
 }
 
 const styles = StyleSheet.create({
@@ -864,7 +875,14 @@ const styles = StyleSheet.create({
   finish: { color: colors.primary, fontSize: 16, fontWeight: '900' },
   pressed: { opacity: 0.65 },
   disabled: { opacity: 0.35 },
-  content: { padding: spacing.md, paddingBottom: spacing.xl, gap: spacing.md },
+  content: { padding: spacing.md, paddingBottom: spacing.xl, gap: spacing.md, width: '100%', maxWidth: 820, alignSelf: 'center' },
+  sessionSummary: { flexDirection: 'row', backgroundColor: colors.surface, borderColor: colors.border, borderWidth: 1, borderRadius: radius.md, paddingVertical: spacing.sm, marginTop: spacing.sm },
+  sessionStat: { flex: 1, alignItems: 'center', gap: 5 },
+  statLabel: { color: colors.textMuted, fontSize: 10, fontWeight: '800' },
+  statValue: { color: colors.text, fontSize: 19, fontWeight: '900', fontVariant: ['tabular-nums'] },
+  progressTrack: { height: 5, backgroundColor: colors.border, overflow: 'hidden', borderRadius: radius.pill, marginTop: spacing.xs },
+  progressFill: { height: '100%', backgroundColor: colors.primary, borderRadius: radius.pill },
+  pickerSearch: { minHeight: 46, borderColor: colors.border, borderWidth: 1, borderRadius: radius.md, backgroundColor: colors.surfaceElevated, paddingHorizontal: spacing.sm, color: colors.text, fontSize: 15 },
   workoutHeader: { gap: 4 },
   workoutName: { color: colors.text, fontSize: 30, fontWeight: '900' },
   workoutNameInput: { paddingVertical: 0, paddingHorizontal: 0 },
@@ -885,7 +903,7 @@ const styles = StyleSheet.create({
   exerciseNote: { color: colors.textMuted, fontSize: 12, marginTop: 4 },
   exerciseNotes: { minHeight: 42, color: colors.text, backgroundColor: colors.surfaceElevated, borderRadius: radius.md, borderWidth: 1, borderColor: colors.border, paddingHorizontal: spacing.sm, paddingVertical: 8, marginBottom: spacing.sm },
   menu: { color: colors.textMuted, fontSize: 18, fontWeight: '900' },
-  tableHeader: { flexDirection: 'row', alignItems: 'center', marginBottom: 6 },
+  tableHeader: { flexDirection: 'row', alignItems: 'center', marginBottom: 6, gap: 5 },
   columnLabel: { color: colors.textMuted, fontSize: 10, fontWeight: '900', textAlign: 'center' },
   setColumn: { width: 42 },
   previousColumn: { flex: 1.3 },
@@ -898,6 +916,8 @@ const styles = StyleSheet.create({
   setNumber: { color: colors.text, fontSize: 15, fontWeight: '900' },
   specialSetNumber: { color: colors.primary },
   previousButton: { minHeight: 38, alignItems: 'center', justifyContent: 'center', borderRadius: radius.sm },
+  previousDetail: { color: colors.textMuted, fontSize: 9, textAlign: 'center' },
+  targetDetail: { color: colors.primary, fontSize: 11, paddingLeft: 47, paddingRight: 6, paddingBottom: 7 },
   previousButtonPressed: { backgroundColor: colors.surfaceElevated },
   previousText: { color: colors.textMuted, fontSize: 12, fontWeight: '700' },
   valueBox: { minHeight: 38, backgroundColor: colors.surfaceElevated, borderWidth: 1, borderColor: colors.border, borderRadius: radius.sm, justifyContent: 'center' },

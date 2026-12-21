@@ -82,9 +82,10 @@ function findDefinitionByHistory(
   definitions: ExerciseDefinition[],
   historicExercise: WorkoutExercise,
 ): ExerciseDefinition | null {
-  return definitions.find((definition) =>
-    exerciseMatchesDefinition(definition, historicExercise),
-  ) ?? null;
+  const matches = definitions.filter((definition) =>
+    exerciseMatchesDefinition(definition, { ...historicExercise, exerciseDefinitionId: undefined }),
+  );
+  return matches.length === 1 ? matches[0] : null;
 }
 
 export function countImportedStrongWorkouts(workouts: CompletedWorkout[]): number {

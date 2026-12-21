@@ -1,3 +1,5 @@
+import { normalizeRole, normalizeSetTargets } from '@/lib/setTargets';
+import { backupFingerprint, backupManifest } from '@/lib/backupManifest';
 import { exerciseLibrary, type ExerciseDefinition } from '@/constants/exercises';
 import type {
   ActiveWorkout,
@@ -15,6 +17,7 @@ import type {
 } from '@/context/ActiveWorkoutContext';
 import {
   clearIrrelevantMetrics,
+  exerciseTypeUsesReps,
   normalizeExerciseType,
 } from '@/lib/exerciseTracking';
 
@@ -82,7 +85,7 @@ function normalizePreferences(raw: unknown): AppPreferences {
   };
 }
 
-function normalizeSet(raw: unknown, fallbackId: string): WorkoutSet {
+function normalizeSet(raw: unknown, fallbackId: string, usesReps = true): WorkoutSet {
   const set = raw && typeof raw === 'object' ? (raw as Partial<WorkoutSet>) : {};
   const setType = validSetTypes.has(set.setType as WorkoutSetType)
     ? (set.setType as WorkoutSetType)
@@ -90,6 +93,12 @@ function normalizeSet(raw: unknown, fallbackId: string): WorkoutSet {
 
   return {
     id: safeString(set.id, fallbackId),
+    setRole: normalizeRole(set.setRole, setType),
+    targets: normalizeSetTargets(set.targets, usesReps),
+    previousRpe: safeNumber(set.previousRpe),
+    previousRir: safeNumber(set.previousRir),
+    previousAt: safeNumber(set.previousAt),
+    previousMatch: set.previousMatch === 'role' || set.previousMatch === 'type' || set.previousMatch === 'unclassified' ? set.previousMatch : undefined,
     previousWeight: safeNumber(set.previousWeight),
     previousReps: safeNumber(set.previousReps),
     previousDurationSeconds: safeNumber(set.previousDurationSeconds),
@@ -136,7 +145,7 @@ function normalizeExercise(
   const sets = Array.isArray(exercise.sets)
     ? exercise.sets.map((set, index) =>
         clearIrrelevantMetrics(
-          normalizeSet(set, `${fallbackId}-set-${index + 1}`),
+          normalizeSet(set, `${fallbackId}-set-${index + 1}`, exerciseTypeUsesReps(exerciseType)),
           exerciseType,
         ),
       )
@@ -441,9 +450,71 @@ export function parseLiftFlowBackup(text: string): PersistedLiftFlowState {
   } catch {
     throw new Error('This file is not valid JSON.');
   }
+  const object = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw as Record<string, unknown> : null;
+  if (!object || (object.app !== undefined && object.app !== 'LiftFlow')) {
+    throw new Error('This file is not a compatible LiftFlow backup.');
+  }
+  if (object.kind === 'workout-plan') {
+    throw new Error('This is a workout plan. Use Import workout plan (JSON) instead of restoring a full backup.');
+  }
+  if (object.kind !== undefined && object.kind !== 'full-backup') {
+    throw new Error('Unknown LiftFlow JSON file type.');
+  }
+  const currentFormat = object.version === STORAGE_VERSION || object.kind === 'full-backup';
+  if (currentFormat) {
+    const arrays = ['exercises', 'folders', 'templates', 'incompleteWorkouts', 'completedWorkouts', 'deletedWorkouts'] as const;
+    const isRecord = (value: unknown): value is Record<string, unknown> =>
+      Boolean(value && typeof value === 'object' && !Array.isArray(value));
+    if (arrays.some((key) => !Array.isArray(object[key])) ||
+        !Object.hasOwn(object, 'activeWorkout') ||
+        (object.activeWorkout !== null && !isRecord(object.activeWorkout)) ||
+        !isRecord(object.restTimerSettings) || !isRecord(object.preferences)) {
+      throw new Error('Incomplete LiftFlow backup. No data was changed.');
+    }
+    // Check nested structure before the permissive legacy migration can repair
+    // or silently discard fields.
+    const idName = (value: unknown) => isRecord(value) &&
+      typeof value.id === 'string' && value.id.trim().length > 0 &&
+      typeof value.name === 'string' && value.name.trim().length > 0;
+    const workouts = [...(object.templates as unknown[]), ...(object.completedWorkouts as unknown[]),
+      ...(object.incompleteWorkouts as unknown[]), ...(object.deletedWorkouts as unknown[]),
+      ...(object.activeWorkout === null ? [] : [object.activeWorkout])];
+    if ([...(object.exercises as unknown[]), ...(object.folders as unknown[])].some((item) => !idName(item)) ||
+        workouts.some((workout) => !idName(workout) || !isRecord(workout) || !Array.isArray(workout.exercises) ||
+          workout.exercises.some((exercise) => !idName(exercise) || !isRecord(exercise) ||
+            !Array.isArray(exercise.sets) || !exercise.sets.length || exercise.sets.some((set) =>
+              !isRecord(set) || typeof set.id !== 'string' || !set.id || typeof set.completed !== 'boolean')))) {
+      throw new Error('Invalid workout records in the backup. No data was changed.');
+    }
+    const snapshot = object as unknown as LiftFlowStateSnapshot;
+    if (object.kind === 'full-backup') {
+      const expected = backupManifest(snapshot);
+      const matches = (a: unknown, b: unknown): boolean => {
+        if (typeof a !== 'object' || a === null || typeof b !== 'object' || b === null) return a === b;
+        const left = a as Record<string, unknown>;
+        const right = b as Record<string, unknown>;
+        return Object.keys(left).length === Object.keys(right).length &&
+          Object.keys(left).every((key) => Object.hasOwn(right, key) && matches(left[key], right[key]));
+      };
+      if (!matches(expected, object.manifest)) throw new Error('Backup record counts do not match the manifest. No data was changed.');
+      if (object.fingerprint !== backupFingerprint(snapshot)) throw new Error('Backup data failed its corruption check. No data was changed.');
+    }
+  }
   const normalized = normalizeLiftFlowState(raw);
   if (!normalized) {
     throw new Error('This file is not a compatible LiftFlow backup.');
+  }
+  if (currentFormat) {
+    const before = object as unknown as LiftFlowStateSnapshot;
+    if (before.deletedWorkouts.some((item) => typeof item.deletedAt !== 'number' || !Number.isFinite(item.deletedAt) || item.deletedAt < 0)) {
+      throw new Error('Invalid deleted-workout timestamp. No data was changed.');
+    }
+    const retained = { ...before, deletedWorkouts: before.deletedWorkouts.filter((item) =>
+      typeof item.deletedAt === 'number' && Date.now() - item.deletedAt <= RECENTLY_DELETED_RETENTION_MS) };
+    // The existing 30-day trash policy is the only expected record removal.
+    if (JSON.stringify(backupManifest(retained)) !== JSON.stringify(backupManifest(normalized))) {
+      throw new Error('Some backup records could not be restored. No data was changed.');
+    }
   }
   return normalized;
 }

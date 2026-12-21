@@ -1,3 +1,7 @@
+import { roleProgressHistory } from '@/lib/roleProgress';
+import { roleLabel, targetResult } from '@/lib/setTargets';
+import { performanceDelta } from '@/lib/previousPerformance';
+import { formatSetMetrics } from '@/lib/exerciseTracking';
 import { useEffect, useMemo, useState } from 'react';
 import {
   Modal,
@@ -205,6 +209,21 @@ export default function ProgressScreen() {
                 completedWorkouts={completedWorkouts}
                 range={range}
               />
+              <View style={{ gap: 12, marginTop: 12 }}>
+                {(['top', 'backoff'] as const).map(role => {
+                  const sessions = roleProgressHistory(selectedExercise, rangedWorkouts, role);
+                  return <View key={role} style={{ gap: 7, borderTopWidth: 1, borderTopColor: colors.border, paddingTop: 12 }}>
+                    <Text style={{ color: colors.text, fontWeight: '800', fontSize: 15 }}>{roleLabel(role)} progression</Text>
+                    {!sessions.length ? <Text style={styles.exerciseDetail}>No tagged {roleLabel(role).toLowerCase()} history in this range.</Text> : sessions.slice(0, 6).map(session => <View key={session.workoutId} style={{ backgroundColor: colors.surfaceElevated, borderRadius: radius.md, padding: 10, gap: 5 }}>
+                      <Text style={styles.exerciseDetail}>{formatProgressDate(session.at)}</Text>
+                      {session.sets.map(({ set, previous }, index) => <View key={set.id} style={{ gap: 3 }}>
+                        <Text style={{ color: colors.text, fontWeight: '700' }}>{index + 1}. {formatSetMetrics(selectedExercise.exerciseType, set).replace(/\blb\b/g, preferences.weightUnit)}{set.rir !== undefined ? ` · ${set.rir} RIR` : set.rpe !== undefined ? ` · RPE ${set.rpe}` : ''}</Text>
+                        <Text style={styles.exerciseDetail}>{[previous ? performanceDelta(set, previous, preferences.weightUnit) || ((set.weight !== undefined && previous.weight !== undefined) || (set.reps !== undefined && previous.reps !== undefined) ? 'No load/rep change' : 'No comparable load/reps') : 'First recorded comparison in range', targetResult(set)].filter(Boolean).join(' · ')}</Text>
+                      </View>)}
+                    </View>)}
+                  </View>;
+                })}
+              </View>
             </>
           ) : (
             <EmptyState

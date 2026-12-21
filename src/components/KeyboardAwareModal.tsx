@@ -22,6 +22,7 @@ export function KeyboardAwareModal({
   onClose,
   children,
   onShow,
+  footer,
   cardStyle,
   contentContainerStyle,
 }: {
@@ -29,6 +30,7 @@ export function KeyboardAwareModal({
   onClose: () => void;
   children: ReactNode;
   onShow?: () => void;
+  footer?: ReactNode;
   cardStyle?: StyleProp<ViewStyle>;
   contentContainerStyle?: StyleProp<ViewStyle>;
 }) {
@@ -59,6 +61,7 @@ export function KeyboardAwareModal({
             >
               {children}
             </ScrollView>
+            {footer ? <View style={styles.footer}>{footer}</View> : null}
           </View>
         </View>
       </KeyboardAvoidingView>
@@ -120,6 +123,7 @@ const styles = StyleSheet.create({
     paddingBottom: spacing.xl,
     gap: spacing.md,
   },
+  footer: { padding: spacing.md, borderTopWidth: StyleSheet.hairlineWidth, borderColor: colors.border, backgroundColor: colors.surface },
   keyboardToolbar: {
     minHeight: 46,
     alignItems: 'flex-end',

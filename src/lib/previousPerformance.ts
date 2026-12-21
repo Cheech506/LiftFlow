@@ -1,60 +1,50 @@
-import type {
-  CompletedWorkout,
-  WorkoutExercise,
-  WorkoutSet,
-} from '@/context/ActiveWorkoutContext';
+import type { CompletedWorkout, WorkoutExercise, WorkoutSet } from '@/context/ActiveWorkoutContext';
+import { clearPrevious, normalizeRole } from '@/lib/setTargets';
 
-function normalizeName(value: string) {
-  return value.trim().toLowerCase();
+export function exercisesMatch(current: WorkoutExercise, historic: WorkoutExercise) {
+  if (current.exerciseType !== historic.exerciseType) return false;
+  if (current.exerciseDefinitionId && historic.exerciseDefinitionId) return current.exerciseDefinitionId === historic.exerciseDefinitionId;
+  return current.name.trim().toLowerCase() === historic.name.trim().toLowerCase();
 }
 
-function exercisesMatch(current: WorkoutExercise, historic: WorkoutExercise) {
-  if (
-    current.exerciseDefinitionId &&
-    historic.exerciseDefinitionId &&
-    current.exerciseDefinitionId === historic.exerciseDefinitionId
-  ) {
-    return true;
-  }
+const typeOf = (set: WorkoutSet) => set.setType ?? 'normal';
+const roleOf = (set: WorkoutSet) => normalizeRole(set.setRole, set.setType);
+const sameKind = (a: WorkoutSet, b: WorkoutSet) => typeOf(a) === typeOf(b) && roleOf(a) === roleOf(b);
 
-  return normalizeName(current.name) === normalizeName(historic.name);
-}
-
-function completedSets(exercise: WorkoutExercise) {
-  return exercise.sets.filter((set) => set.completed);
-}
-
-function withPreviousMetrics(set: WorkoutSet, previous?: WorkoutSet): WorkoutSet {
-  return {
-    ...set,
-    previousWeight: previous?.weight,
-    previousReps: previous?.reps,
-    previousDurationSeconds: previous?.durationSeconds,
-    previousDistance: previous?.distance,
-  };
-}
-
-/**
- * Adds Strong-style "Previous" values without changing the planned/current values.
- * The newest completed session for each exercise is used and set rows are matched
- * by their visible order.
- */
-export function applyPreviousPerformance(
-  exercises: WorkoutExercise[],
-  history: CompletedWorkout[],
-): WorkoutExercise[] {
-  const newestFirst = [...history].sort((left, right) => right.startedAt - left.startedAt);
-
-  return exercises.map((exercise) => {
-    const previousExercise = newestFirst
-      .flatMap((workout) => workout.exercises)
-      .find((candidate) => exercisesMatch(exercise, candidate) && completedSets(candidate).length > 0);
-    const previousSets = previousExercise ? completedSets(previousExercise) : [];
-
-    return {
-      ...exercise,
-      sets: exercise.sets.map((set, index) => withPreviousMetrics(set, previousSets[index])),
-    };
+/** Match completed history by exercise identity, set type and role. Legacy history
+ * may be shown as an explicitly unclassified reference, never as a tagged result. */
+export function applyPreviousPerformance(exercises: WorkoutExercise[], history: CompletedWorkout[]): WorkoutExercise[] {
+  const newestFirst = [...history].sort((a, b) => b.startedAt - a.startedAt);
+  return exercises.map(exercise => {
+    const sessions = newestFirst.flatMap(workout => workout.exercises
+      .filter(candidate => exercisesMatch(exercise, candidate))
+      .map(candidate => ({ at: workout.startedAt, sets: candidate.sets.filter(s => s.completed) })));
+    return { ...exercise, sets: exercise.sets.map((set, index) => {
+      const role = roleOf(set);
+      const ordinal = exercise.sets.slice(0, index).filter(s => sameKind(s, set)).length;
+      let session = sessions.find(s => s.sets.some(candidate => sameKind(candidate, set)));
+      let previous = session?.sets.filter(candidate => sameKind(candidate, set))[ordinal];
+      let match: WorkoutSet['previousMatch'] = role ? 'role' : 'type';
+      if (!session && role) {
+        // Use only wholly unclassified working sets; never treat an explicit
+        // back-off set as a top set (or the reverse).
+        session = sessions.find(s => s.sets.some(c => typeOf(c) === 'normal') && !s.sets.some(c => roleOf(c)));
+        const workingOrdinal = exercise.sets.slice(0, index).filter(c => typeOf(c) === 'normal').length;
+        previous = session?.sets.filter(c => typeOf(c) === 'normal')[workingOrdinal];
+        match = 'unclassified';
+      }
+      return previous ? { ...clearPrevious(set), previousWeight: previous.weight, previousReps: previous.reps,
+        previousDurationSeconds: previous.durationSeconds, previousDistance: previous.distance,
+        previousRpe: previous.rpe, previousRir: previous.rir, previousAt: session?.at, previousMatch: match } : clearPrevious(set);
+    }) };
   });
 }
 
+export function performanceDelta(set: WorkoutSet, previous: Pick<WorkoutSet, 'weight' | 'reps'>, unit: string) {
+  const change = (now: number | undefined, before: number | undefined, suffix: string) => {
+    if (now === undefined || before === undefined) return '';
+    const delta = Math.round((now - before) * 100) / 100;
+    return delta === 0 ? '' : `${delta > 0 ? '+' : ''}${delta} ${suffix}`;
+  };
+  return [change(set.weight, previous.weight, unit), change(set.reps, previous.reps, 'reps')].filter(Boolean).join(' · ');
+}

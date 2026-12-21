@@ -29,8 +29,12 @@ import {
   scheduleRestTimerAlert,
   signalRestTimerComplete,
 } from '@/lib/restTimerAlerts';
+import { normalizeRole, startPlannedSet, type SetRole, type SetTargets } from '@/lib/setTargets';
 import { applyPreviousPerformance } from '@/lib/previousPerformance';
 import { createUuid } from '@/lib/ids';
+import { applyReviewedStrongChange, type StrongHistoryChange } from '@/lib/strongHistoryChange';
+import { prepareWorkoutPlanImport } from '@/lib/workoutPlanImport';
+import { buildSavedTemplate, type WorkoutDraft } from '@/lib/workoutPlanning';
 import { useSnapshotSync, type SyncAction, type SyncState } from '@/context/useSnapshotSync';
 import { snapshotHash } from '@/lib/snapshotSync';
 import { loadLiftFlowState, saveLiftFlowSafetyBackup, saveLiftFlowState } from '@/storage/liftflowStorage';
@@ -40,6 +44,12 @@ export type EffortMode = 'rpe' | 'rir';
 
 export type WorkoutSet = {
   id: string;
+  setRole?: SetRole;
+  targets?: SetTargets;
+  previousRpe?: number;
+  previousRir?: number;
+  previousAt?: number;
+  previousMatch?: 'role' | 'type' | 'unclassified';
   previousWeight?: number;
   previousReps?: number;
   previousDurationSeconds?: number;
@@ -171,19 +181,8 @@ export type ExerciseUsage = {
   activeWorkout: boolean;
 };
 
-export type CreateTemplateInput = {
-  name: string;
-  folder: string;
-  exerciseIds: string[];
-  setCount: number;
-};
-
-export type UpdateTemplateInput = {
-  id: string;
-  name: string;
-  folder: string;
-  exercises: WorkoutExercise[];
-};
+export type CreateTemplateInput = WorkoutDraft;
+export type UpdateTemplateInput = WorkoutDraft & { id: string };
 
 export type CreateManualWorkoutInput = {
   name: string;
@@ -220,7 +219,7 @@ type ActiveWorkoutContextValue = {
   deleteFolder: (folderId: string) => boolean;
   moveFolder: (folderId: string, direction: MoveDirection) => void;
   setFolderArchived: (folderId: string, archived: boolean) => void;
-  createTemplate: (input: CreateTemplateInput) => WorkoutTemplate;
+  createTemplate: (input: CreateTemplateInput) => WorkoutTemplate | null;
   updateTemplate: (input: UpdateTemplateInput) => WorkoutTemplate | null;
   duplicateTemplate: (templateId: string) => WorkoutTemplate | null;
   moveTemplate: (templateId: string, direction: MoveDirection) => void;
@@ -230,6 +229,7 @@ type ActiveWorkoutContextValue = {
   startWorkout: (name: string, templateId?: string) => boolean;
   toggleSet: (exerciseId: string, setId: string) => void;
   setSetType: (exerciseId: string, setId: string, setType: WorkoutSetType) => void;
+  setSetRole: (exerciseId: string, setId: string, role?: SetRole) => void;
   toggleSetType: (exerciseId: string, setId: string) => void;
   updateSetValue: (exerciseId: string, setId: string, field: SetValueField, value: number | undefined) => void;
   updateSetEffort: (exerciseId: string, setId: string, mode: EffortMode | null, value?: number) => void;
@@ -269,6 +269,8 @@ type ActiveWorkoutContextValue = {
   repeatCompletedWorkout: (workoutId: string) => boolean;
   saveCompletedWorkoutAsTemplate: (workoutId: string) => WorkoutTemplate | null;
   getStateSnapshot: () => LiftFlowStateSnapshot;
+  importWorkoutPlan: (text: string) => Promise<ReturnType<typeof prepareWorkoutPlanImport>>;
+  commitStrongHistoryChange: (reviewed: LiftFlowStateSnapshot, change: StrongHistoryChange) => Promise<void>;
   restoreState: (snapshot: LiftFlowStateSnapshot) => Promise<void>;
 };
 
@@ -468,25 +470,9 @@ const cloneTemplateExercises = (template: WorkoutTemplate): WorkoutExercise[] =>
           return id;
         })()
       : undefined,
-    sets: exercise.sets.map((set, index) => ({
-      id: createUuid(),
-      ...copyMetricValues(set),
-      rpe: set.rpe,
-      rir: set.rir,
-      setType: set.setType ?? 'normal',
-      completed: false,
-    })),
+    sets: exercise.sets.map((set) => startPlannedSet(set, createUuid(), true)),
   }));
 };
-
-function createSetFromDefinition(definition: ExerciseDefinition, id: string): WorkoutSet {
-  return {
-    id,
-    ...defaultMetricsForExercise(definition),
-    setType: 'normal',
-    completed: false,
-  };
-}
 
 function createWorkoutSetFromDefinition(definition: ExerciseDefinition, id: string): WorkoutSet {
   const defaults = defaultMetricsForExercise(definition);
@@ -845,71 +831,34 @@ export function ActiveWorkoutProvider({ children }: PropsWithChildren) {
     ));
   }, []);
 
-  const createTemplate = useCallback((input: CreateTemplateInput) => {
-    const templateId = createUuid();
-    const selected = input.exerciseIds
-      .map((id) => exercises.find((item) => item.id === id))
-      .filter((item): item is ExerciseDefinition => Boolean(item && !item.archived));
-    const safeSetCount = Math.min(10, Math.max(1, Math.round(input.setCount)));
-    const templateExercises = selected.map((definition) => ({
-      id: createUuid(),
-      exerciseDefinitionId: definition.id,
-      name: definition.name,
-      exerciseType: normalizeExerciseType(definition.exerciseType),
-      restSeconds: definition.defaultRestSeconds ?? restTimerSettings.defaultSeconds,
-      notes: '',
-      sets: Array.from({ length: safeSetCount }, (_, index) =>
-        createSetFromDefinition(definition, createUuid()),
-      ),
-    }));
-    const template: WorkoutTemplate = {
-      id: templateId,
-      name: input.name.trim(),
-      folder: canonicalFolderName(folders, input.folder),
-      detail: getTemplateDetail(templateExercises),
-      exercises: templateExercises,
-    };
+  const ensureTemplateFolder = useCallback((folderName: string) => {
+    if (!folderName) return;
     setFolders((current) => {
-      if (!template.folder) return current;
-      const existing = current.find((folder) => folder.name.toLowerCase() === template.folder.toLowerCase());
-      if (!existing) return [...current, { id: createUuid(), name: template.folder }];
+      const existing = current.find((folder) => folder.name.toLowerCase() === folderName.toLowerCase());
+      if (!existing) return [...current, { id: createUuid(), name: folderName }];
       return existing.archived
         ? current.map((folder) => folder.id === existing.id ? { ...folder, archived: false } : folder)
         : current;
     });
+  }, []);
+
+  const createTemplate = useCallback((input: CreateTemplateInput) => {
+    const template = buildSavedTemplate(createUuid(), input, folders);
+    if (!template) return null;
+    ensureTemplateFolder(template.folder);
     setTemplates((current) => [...current, template]);
     return template;
-  }, [exercises, folders, restTimerSettings.defaultSeconds]);
+  }, [folders, ensureTemplateFolder]);
 
   const updateTemplate = useCallback((input: UpdateTemplateInput) => {
-    const name = input.name.trim();
-    if (!name || input.exercises.length === 0) return null;
-    const normalized = normalizeSupersetMembers(input.exercises.map((exercise, exerciseIndex) => {
-      const exerciseType = normalizeExerciseType(exercise.exerciseType);
-      return {
-        ...exercise,
-        exerciseType,
-        id: exercise.id || `${input.id}-exercise-${exerciseIndex + 1}`,
-        sets: exercise.sets.map((set, setIndex) => ({
-          ...clearIrrelevantMetrics(set, exerciseType),
-          id: set.id || `${input.id}-${exercise.id || exerciseIndex + 1}-set-${setIndex + 1}`,
-          completed: false,
-          setType: set.setType ?? 'normal',
-        })),
-      };
-    }));
-    const updated: WorkoutTemplate = { id: input.id, name, folder: canonicalFolderName(folders, input.folder), detail: getTemplateDetail(normalized), exercises: normalized };
-    setFolders((current) => {
-      if (!updated.folder) return current;
-      const existing = current.find((folder) => folder.name.toLowerCase() === updated.folder.toLowerCase());
-      if (!existing) return [...current, { id: createUuid(), name: updated.folder }];
-      return existing.archived
-        ? current.map((folder) => folder.id === existing.id ? { ...folder, archived: false } : folder)
-        : current;
-    });
-    setTemplates((current) => current.map((template) => template.id === input.id ? { ...updated, archived: template.archived } : template));
+    const existing = templates.find((template) => template.id === input.id);
+    if (!existing) return null;
+    const updated = buildSavedTemplate(existing.id, input, folders, existing.archived);
+    if (!updated) return null;
+    ensureTemplateFolder(updated.folder);
+    setTemplates((current) => current.map((template) => template.id === input.id ? updated : template));
     return updated;
-  }, [folders]);
+  }, [folders, templates, ensureTemplateFolder]);
 
   const duplicateTemplate = useCallback((templateId: string) => {
     const source = templates.find((template) => template.id === templateId);
@@ -997,8 +946,10 @@ export function ActiveWorkoutProvider({ children }: PropsWithChildren) {
   }, []);
 
   const toggleSet = useCallback((exerciseId: string, setId: string) => updateWorkoutExercise(exerciseId, (exercise) => ({ ...exercise, sets: exercise.sets.map((set) => set.id === setId ? { ...set, completed: !set.completed } : set) })), [updateWorkoutExercise]);
-  const setSetType = useCallback((exerciseId: string, setId: string, setType: WorkoutSetType) => updateWorkoutExercise(exerciseId, (exercise) => ({ ...exercise, sets: exercise.sets.map((set) => set.id === setId ? { ...set, setType } : set) })), [updateWorkoutExercise]);
-  const toggleSetType = useCallback((exerciseId: string, setId: string) => updateWorkoutExercise(exerciseId, (exercise) => ({ ...exercise, sets: exercise.sets.map((set) => set.id === setId ? { ...set, setType: (set.setType ?? 'normal') === 'warmup' ? 'normal' : 'warmup' } : set) })), [updateWorkoutExercise]);
+  const refreshPrevious = useCallback((exercise: WorkoutExercise) => applyPreviousPerformance([exercise], completedWorkouts)[0], [completedWorkouts]);
+  const setSetType = useCallback((exerciseId: string, setId: string, setType: WorkoutSetType) => updateWorkoutExercise(exerciseId, (exercise) => refreshPrevious({ ...exercise, sets: exercise.sets.map((set) => set.id === setId ? { ...set, setType, setRole: normalizeRole(set.setRole, setType) } : set) })), [refreshPrevious, updateWorkoutExercise]);
+  const setSetRole = useCallback((exerciseId: string, setId: string, role?: SetRole) => updateWorkoutExercise(exerciseId, (exercise) => refreshPrevious({ ...exercise, sets: exercise.sets.map((set) => set.id === setId ? { ...set, setRole: normalizeRole(role, set.setType) } : set) })), [refreshPrevious, updateWorkoutExercise]);
+  const toggleSetType = useCallback((exerciseId: string, setId: string) => updateWorkoutExercise(exerciseId, (exercise) => refreshPrevious({ ...exercise, sets: exercise.sets.map((set) => set.id === setId ? { ...set, setRole: undefined, setType: (set.setType ?? 'normal') === 'warmup' ? 'normal' : 'warmup' } : set) })), [refreshPrevious, updateWorkoutExercise]);
   const updateSetValue = useCallback((exerciseId: string, setId: string, field: SetValueField, value: number | undefined) => updateWorkoutExercise(exerciseId, (exercise) => ({ ...exercise, sets: exercise.sets.map((set) => set.id === setId ? { ...set, [field]: value } : set) })), [updateWorkoutExercise]);
   const updateSetEffort = useCallback((exerciseId: string, setId: string, mode: EffortMode | null, value?: number) => updateWorkoutExercise(exerciseId, (exercise) => ({ ...exercise, sets: exercise.sets.map((set) => {
     if (set.id !== setId) return set;
@@ -1019,28 +970,14 @@ export function ActiveWorkoutProvider({ children }: PropsWithChildren) {
 
   const addSet = useCallback((exerciseId: string) => updateWorkoutExercise(exerciseId, (exercise) => {
     const last = exercise.sets.at(-1);
-    const metrics = last
-      ? copyMetricValues(last)
-      : {};
-    return {
-      ...exercise,
-      sets: [
-        ...exercise.sets,
-        clearIrrelevantMetrics<WorkoutSet>(
-          {
-            id: createUuid(),
-            ...metrics,
-            setType: 'normal',
-            completed: false,
-          },
-          exercise.exerciseType,
-        ),
-      ],
-    };
-  }), [updateWorkoutExercise]);
+    const added = last ? startPlannedSet(last, createUuid(), false) : { id: createUuid(), completed: false };
+    return refreshPrevious({ ...exercise, sets: [...exercise.sets, clearIrrelevantMetrics<WorkoutSet>({
+      ...added, setType: 'normal', setRole: last?.setRole === 'backoff' ? 'backoff' : undefined,
+    }, exercise.exerciseType)] });
+  }), [refreshPrevious, updateWorkoutExercise]);
 
-  const removeSet = useCallback((exerciseId: string, setId: string) => updateWorkoutExercise(exerciseId, (exercise) => exercise.sets.length <= 1 ? exercise : { ...exercise, sets: exercise.sets.filter((set) => set.id !== setId) }), [updateWorkoutExercise]);
-  const moveSet = useCallback((exerciseId: string, setId: string, direction: MoveDirection) => updateWorkoutExercise(exerciseId, (exercise) => ({ ...exercise, sets: moveItem(exercise.sets, exercise.sets.findIndex((set) => set.id === setId), direction) })), [updateWorkoutExercise]);
+  const removeSet = useCallback((exerciseId: string, setId: string) => updateWorkoutExercise(exerciseId, (exercise) => exercise.sets.length <= 1 ? exercise : refreshPrevious({ ...exercise, sets: exercise.sets.filter((set) => set.id !== setId) })), [refreshPrevious, updateWorkoutExercise]);
+  const moveSet = useCallback((exerciseId: string, setId: string, direction: MoveDirection) => updateWorkoutExercise(exerciseId, (exercise) => refreshPrevious({ ...exercise, sets: moveItem(exercise.sets, exercise.sets.findIndex((set) => set.id === setId), direction) })), [refreshPrevious, updateWorkoutExercise]);
 
   const addExercise = useCallback((exerciseId: string) => {
     const definition = exercises.find((item) => item.id === exerciseId);
@@ -1278,7 +1215,7 @@ export function ActiveWorkoutProvider({ children }: PropsWithChildren) {
       setTemplates((current) => current.map((template) => template.id !== workout.sourceTemplateId ? template : {
         ...template,
         detail: getTemplateDetail(workout.exercises),
-        exercises: workout.exercises.map((exercise) => ({ ...exercise, sets: exercise.sets.map((set) => ({ ...set, id: createUuid(), previousWeight: undefined, previousReps: undefined, previousDurationSeconds: undefined, previousDistance: undefined, completed: false })) })),
+        exercises: workout.exercises.map((exercise) => ({ ...exercise, sets: exercise.sets.map((set) => startPlannedSet(set, createUuid(), false)) })),
       }));
     }
     restTimerGenerationRef.current += 1;
@@ -1396,12 +1333,7 @@ export function ActiveWorkoutProvider({ children }: PropsWithChildren) {
     const repeatedExercises = completed.exercises.map((exercise, exerciseIndex) => ({
       ...exercise,
       id: createUuid(),
-      sets: exercise.sets.map((set, setIndex) => ({
-        ...set,
-        id: createUuid(),
-        ...copyMetricValues(set),
-        completed: false,
-      })),
+      sets: exercise.sets.map((set) => startPlannedSet(set, createUuid(), false)),
     }));
     setWorkout({
       id: createUuid(),
@@ -1409,7 +1341,7 @@ export function ActiveWorkoutProvider({ children }: PropsWithChildren) {
       startedAt: stamp,
       sourceTemplateId: completed.sourceTemplateId,
       notes: '',
-      exercises: applyPreviousPerformance(repeatedExercises, [completed, ...completedWorkouts]),
+      exercises: applyPreviousPerformance(repeatedExercises, completedWorkouts),
     });
     return true;
   }, [completedWorkouts, workout]);
@@ -1422,7 +1354,7 @@ export function ActiveWorkoutProvider({ children }: PropsWithChildren) {
       name: `${completed.name} Copy`,
       folder: canonicalFolderName(folders, completed.sourceFolder || 'From History'),
       detail: getTemplateDetail(completed.exercises),
-      exercises: completed.exercises.map((exercise) => ({ ...exercise, id: createUuid(), sets: exercise.sets.map((set) => ({ ...set, id: createUuid(), previousWeight: undefined, previousReps: undefined, previousDurationSeconds: undefined, previousDistance: undefined, completed: false })) })),
+      exercises: completed.exercises.map((exercise) => ({ ...exercise, id: createUuid(), sets: exercise.sets.map((set) => startPlannedSet(set, createUuid(), false)) })),
     };
     setFolders((current) => current.some((folder) => folder.name.toLowerCase() === template.folder.toLowerCase())
       ? current
@@ -1431,7 +1363,55 @@ export function ActiveWorkoutProvider({ children }: PropsWithChildren) {
     return template;
   }, [completedWorkouts, folders]);
 
-  const getStateSnapshot = useCallback((): LiftFlowStateSnapshot => ({ restTimerSettings: { ...restTimerSettings }, preferences: { ...preferences }, exercises: exercises.map((item) => ({ ...item })), folders: folders.map((item) => ({ ...item })), templates: templates.map((item) => ({ ...item, exercises: cloneExercises(item.exercises) })), activeWorkout: workout ? { ...workout, restTimerNotificationId: undefined, exercises: cloneExercises(workout.exercises) } : null, incompleteWorkouts: incompleteWorkouts.map((item) => ({ ...item, exercises: cloneExercises(item.exercises) })), completedWorkouts: completedWorkouts.map((item) => ({ ...item, exercises: cloneExercises(item.exercises) })), deletedWorkouts: deletedWorkouts.map((item) => ({ ...item, exercises: cloneExercises(item.exercises) })) }), [completedWorkouts, deletedWorkouts, exercises, folders, incompleteWorkouts, preferences, restTimerSettings, templates, workout]);
+  const getStateSnapshot = useCallback((): LiftFlowStateSnapshot => {
+    const snapshot = latestSnapshotRef.current;
+    if (!snapshot) throw new Error('Workout data is not ready.');
+    return {
+      restTimerSettings: { ...snapshot.restTimerSettings }, preferences: { ...snapshot.preferences },
+      exercises: snapshot.exercises.map((item) => ({ ...item })), folders: snapshot.folders.map((item) => ({ ...item })),
+      templates: snapshot.templates.map((item) => ({ ...item, exercises: cloneExercises(item.exercises) })),
+      activeWorkout: snapshot.activeWorkout ? { ...snapshot.activeWorkout, restTimerNotificationId: undefined, exercises: cloneExercises(snapshot.activeWorkout.exercises) } : null,
+      incompleteWorkouts: snapshot.incompleteWorkouts.map((item) => ({ ...item, restTimerNotificationId: undefined, exercises: cloneExercises(item.exercises) })),
+      completedWorkouts: snapshot.completedWorkouts.map((item) => ({ ...item, exercises: cloneExercises(item.exercises) })),
+      deletedWorkouts: snapshot.deletedWorkouts.map((item) => ({ ...item, exercises: cloneExercises(item.exercises) })),
+    };
+  }, []);
+
+  const importWorkoutPlan = useCallback(async (text: string) => {
+    const before = latestSnapshotRef.current;
+    if (!before) throw new Error('Workout data is not ready.');
+    const plan = prepareWorkoutPlanImport(text, before);
+    if (!plan.addedRoutines) return plan;
+    await saveLiftFlowSafetyBackup(before);
+    if (latestSnapshotRef.current !== before) throw new Error('Workout data changed during import. Please try again.');
+    if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
+    const next = plan.nextState;
+    // Only the exercise library and workout-plan collections change. Active
+    // workout timers, all logged sessions and progress remain untouched.
+    const saving = saveLiftFlowState(next);
+    latestSnapshotRef.current = next;
+    setExercises(next.exercises);
+    setFolders(next.folders);
+    setTemplates(next.templates);
+    await saving;
+    return plan;
+  }, []);
+
+  const commitStrongHistoryChange = useCallback(async (reviewed: LiftFlowStateSnapshot, change: StrongHistoryChange) => {
+    const before = latestSnapshotRef.current;
+    if (!before) throw new Error('Workout data is not ready.');
+    const next = applyReviewedStrongChange(before, reviewed, change);
+    await saveLiftFlowSafetyBackup(before);
+    if (latestSnapshotRef.current !== before) throw new Error('Workout data changed while preparing the safety backup. No import was applied. Please try again.');
+    if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
+    // Never invoke restoreState or update templates, folders, active/incomplete
+    // workouts, deleted workouts or preferences as a side effect of Strong.
+    const saving = saveLiftFlowState(next);
+    latestSnapshotRef.current = next;
+    setExercises(next.exercises);
+    setCompletedWorkouts(next.completedWorkouts);
+    await saving;
+  }, []);
 
   const restoreState = useCallback(async (snapshot: LiftFlowStateSnapshot) => {
     restTimerGenerationRef.current += 1;
@@ -1466,21 +1446,21 @@ export function ActiveWorkoutProvider({ children }: PropsWithChildren) {
     workout, exercises, folders, templates, incompleteWorkouts, completedWorkouts, deletedWorkouts, completedSetCount, totalSetCount, persistenceStatus, syncState, sync, lastSavedAt, restTimerSettings, preferences,
     createExercise, updateExercise, setExerciseArchived, toggleExerciseFavorite, deleteExercise, getExerciseUsage,
     createFolder, renameFolder, deleteFolder, moveFolder, setFolderArchived,
-    createTemplate, updateTemplate, duplicateTemplate, moveTemplate, moveTemplateToFolder, setTemplateArchived, deleteTemplate, startWorkout, toggleSet, setSetType, toggleSetType,
+    createTemplate, updateTemplate, duplicateTemplate, moveTemplate, moveTemplateToFolder, setTemplateArchived, deleteTemplate, startWorkout, toggleSet, setSetType, setSetRole, toggleSetType,
     updateSetValue, updateSetEffort, copyPreviousSet, addSet, removeSet, moveSet, addExercise,
     removeExercise, moveExercise, replaceExercise, createSuperset, removeFromSuperset, updateExerciseNotes, updateWorkoutNotes, updateWorkoutName,
     updateWorkoutExerciseRestSeconds, updateRestTimerSettings, updatePreferences, setRestTimer, adjustRestTimer, pauseRestTimer, resumeRestTimer, restartRestTimer, clearRestTimer, acknowledgeRestTimerComplete, finishWorkout, saveWorkoutForLater, resumeIncompleteWorkout, deleteIncompleteWorkout, discardWorkout, createManualWorkout, updateCompletedWorkout,
     deleteCompletedWorkout, restoreDeletedWorkout, permanentlyDeleteWorkout, repeatCompletedWorkout, saveCompletedWorkoutAsTemplate,
-    getStateSnapshot, restoreState,
+    getStateSnapshot, importWorkoutPlan, commitStrongHistoryChange, restoreState,
   }), [
     workout, exercises, folders, templates, incompleteWorkouts, completedWorkouts, deletedWorkouts, completedSetCount, totalSetCount, persistenceStatus, syncState, sync, lastSavedAt, restTimerSettings, preferences,
     createExercise, updateExercise, setExerciseArchived, toggleExerciseFavorite, deleteExercise, getExerciseUsage,
     createFolder, renameFolder, deleteFolder, moveFolder, setFolderArchived,
-    createTemplate, updateTemplate, duplicateTemplate, moveTemplate, moveTemplateToFolder, setTemplateArchived, deleteTemplate, startWorkout, toggleSet, setSetType, toggleSetType,
+    createTemplate, updateTemplate, duplicateTemplate, moveTemplate, moveTemplateToFolder, setTemplateArchived, deleteTemplate, startWorkout, toggleSet, setSetType, setSetRole, toggleSetType,
     updateSetValue, updateSetEffort, copyPreviousSet, addSet, removeSet, moveSet, addExercise,
     removeExercise, moveExercise, replaceExercise, createSuperset, removeFromSuperset, updateExerciseNotes, updateWorkoutNotes, updateWorkoutName,
     updateWorkoutExerciseRestSeconds, updateRestTimerSettings, updatePreferences, setRestTimer, adjustRestTimer, pauseRestTimer, resumeRestTimer, restartRestTimer, clearRestTimer, acknowledgeRestTimerComplete, finishWorkout, saveWorkoutForLater, resumeIncompleteWorkout, deleteIncompleteWorkout, discardWorkout, createManualWorkout, updateCompletedWorkout,
-    deleteCompletedWorkout, restoreDeletedWorkout, permanentlyDeleteWorkout, repeatCompletedWorkout, saveCompletedWorkoutAsTemplate, getStateSnapshot, restoreState,
+    deleteCompletedWorkout, restoreDeletedWorkout, permanentlyDeleteWorkout, repeatCompletedWorkout, saveCompletedWorkoutAsTemplate, getStateSnapshot, importWorkoutPlan, commitStrongHistoryChange, restoreState,
   ]);
 
   if (!isHydrated) return (

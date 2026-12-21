@@ -97,9 +97,8 @@ export function exerciseMatchesDefinition(
   definition: ExerciseDefinition,
   exercise: WorkoutExercise,
 ): boolean {
-  if (exercise.exerciseDefinitionId && exercise.exerciseDefinitionId === definition.id) {
-    return true;
-  }
+  if (exercise.exerciseDefinitionId) return exercise.exerciseDefinitionId === definition.id;
+  if (exercise.exerciseType !== definition.exerciseType) return false;
 
   const names = [definition.name, ...(definition.previousNames ?? [])].map(normalizeName);
   return names.includes(normalizeName(exercise.name));
@@ -114,7 +113,9 @@ export function findExerciseDefinition(
     if (exact) return exact;
   }
 
-  return definitions.find((definition) => exerciseMatchesDefinition(definition, exercise)) ?? null;
+  const legacy = { ...exercise, exerciseDefinitionId: undefined };
+  const matches = definitions.filter((definition) => exerciseMatchesDefinition(definition, legacy));
+  return matches.length === 1 ? matches[0] : null;
 }
 
 export function buildExerciseProgress(

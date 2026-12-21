@@ -3,11 +3,14 @@ import { useState } from 'react';
 import Constants, { ExecutionEnvironment } from 'expo-constants';
 import { useRouter } from 'expo-router';
 
+import { StrongImportReview } from '@/components/StrongImportReview';
 import { SectionCard } from '@/components/SectionCard';
 import { colors, spacing } from '@/constants/theme';
-import { useActiveWorkout } from '@/context/ActiveWorkoutContext';
+import { useActiveWorkout, type LiftFlowStateSnapshot } from '@/context/ActiveWorkoutContext';
 import { useServerConnection } from '@/context/ServerConnectionContext';
 import { pickTextFile, shareTextFile } from '@/lib/dataTransfer';
+import { describeBackup } from '@/lib/backupManifest';
+import { prepareWorkoutPlanImport } from '@/lib/workoutPlanImport';
 import { buildLiftFlowBackup, buildWorkoutHistoryCsv, exportFileStamp } from '@/lib/exportData';
 import { requestRestTimerAlertPermission } from '@/lib/restTimerAlerts';
 import { confirmAction, showMessage } from '@/lib/settingsDialogs';
@@ -17,9 +20,9 @@ import {
 } from '@/lib/progressRecalculation';
 import {
   buildStrongRollback,
-  formatStrongImportDateRange,
   getLastStrongImportFromWorkouts,
   prepareStrongImport,
+  type StrongImportPlan,
 } from '@/lib/strongImport';
 import { parseLiftFlowBackup } from '@/storage/liftflowStorage';
 
@@ -44,6 +47,8 @@ export default function SettingsScreen() {
     completedWorkouts,
     deletedWorkouts,
     getStateSnapshot,
+    importWorkoutPlan,
+    commitStrongHistoryChange,
     restoreState,
     restTimerSettings,
     updateRestTimerSettings,
@@ -51,6 +56,15 @@ export default function SettingsScreen() {
     updatePreferences,
   } = useActiveWorkout();
   const [busyAction, setBusyAction] = useState<string | null>(null);
+  const [strongReview, setStrongReview] = useState<{
+    text: string;
+    snapshot: LiftFlowStateSnapshot;
+    resolve: (plan: StrongImportPlan | null) => void;
+  } | null>(null);
+  const finishStrongReview = (plan: StrongImportPlan | null) => {
+    strongReview?.resolve(plan);
+    setStrongReview(null);
+  };
   const lastStrongImport = getLastStrongImportFromWorkouts(completedWorkouts);
   const importedStrongWorkoutCount = countImportedStrongWorkouts(completedWorkouts);
   const appVersion = Constants.expoConfig?.version ?? '0.7.0';
@@ -94,6 +108,11 @@ export default function SettingsScreen() {
   });
 
   const exportBackup = () => runAction('Backup export', async () => {
+    if (syncState.status !== 'synced' && !await confirmAction(
+      'Export local training data?',
+      'This device is not confirmed synchronized. The backup contains all data currently on this device; other devices may have changes not included. To capture the latest server data, sync all devices first.',
+      'Export local data',
+    )) return;
     const filename = `LiftFlow-backup-${exportFileStamp()}.json`;
     await shareTextFile(filename, buildLiftFlowBackup(getStateSnapshot()), 'application/json');
   });
@@ -104,7 +123,7 @@ export default function SettingsScreen() {
     const parsed = parseLiftFlowBackup(text);
     const confirmed = await confirmAction(
       'Restore this LiftFlow backup?',
-      `This backup contains ${parsed.exercises.length} exercises, ${parsed.templates.length} templates, and ${parsed.completedWorkouts.length} completed workouts. Your current state will be saved as an automatic safety snapshot first.`,
+      `${describeBackup(parsed)}\n\nThis replaces the entire training database on this device and may sync the replacement to PostgreSQL. Your current state will be saved as a local safety snapshot first. PRs and charts are rebuilt from restored history. Recently deleted workouts older than 30 days expire as usual.`,
       'Restore',
       true,
     );
@@ -120,9 +139,27 @@ export default function SettingsScreen() {
       restTimerSettings: parsed.restTimerSettings,
       preferences: parsed.preferences,
     });
-    showMessage('Backup restored', 'LiftFlow restored the backup successfully.');
+    showMessage('Backup restored', 'All backup training data and preferences were restored. Progress is calculated from the restored history. Check your sync status to confirm PostgreSQL has received the changes.');
   });
 
+
+  const importPlan = () => runAction('Workout plan import', async () => {
+    const text = await pickTextFile(['application/json', 'text/plain']);
+    if (!text) return;
+    const preview = prepareWorkoutPlanImport(text, getStateSnapshot());
+    if (!preview.addedRoutines) {
+      showMessage('Already imported', 'Matching routines already exist. No workout data was changed.');
+      return;
+    }
+    const confirmed = await confirmAction(
+      `Import ${preview.name}?`,
+      `Add ${preview.addedRoutines} routines, ${preview.plannedSets} planned sets and ${preview.addedExercises} new exercise definitions. Skip ${preview.skippedRoutines} existing routines. Your history, PRs, active workout and preferences will not be replaced.`,
+      'Import plan',
+    );
+    if (!confirmed) return;
+    const imported = await importWorkoutPlan(text);
+    showMessage('Workout plan imported', `Added ${imported.addedRoutines} routines to ${imported.name}. Find them in Workouts. Existing routines and training history were kept. Check sync status to confirm the server has received the plan.`);
+  });
 
   const importStrongCsv = () => runAction('Strong import', async () => {
     const text = await pickTextFile([
@@ -134,36 +171,25 @@ export default function SettingsScreen() {
     if (!text) return;
 
     const snapshot = getStateSnapshot();
-    const plan = prepareStrongImport(text, snapshot);
-    const preview = plan.preview;
-    if (preview.workoutsReady === 0) {
-      const reason = preview.duplicateWorkouts > 0
-        ? `LiftFlow found ${preview.duplicateWorkouts} workout${preview.duplicateWorkouts === 1 ? '' : 's'}, but all of them already exist in History.`
+    const initial = prepareStrongImport(text, snapshot);
+    if (initial.preview.workoutsReady === 0) {
+      const reason = initial.preview.duplicateWorkouts > 0
+        ? `LiftFlow found ${initial.preview.duplicateWorkouts} workout(s) that already exist in History or Recently Deleted.`
         : 'LiftFlow could not find any valid workout sets in this file.';
       showMessage('Nothing new to import', reason);
       return;
     }
-
-    const warningText = preview.warnings.length > 0
-      ? `\n\nNotes:\n${preview.warnings.slice(0, 3).map((warning) => `• ${warning}`).join('\n')}`
-      : '';
-    const confirmed = await confirmAction(
-      'Import Strong workout history?',
-      `${preview.workoutsReady} workout${preview.workoutsReady === 1 ? '' : 's'} will be added (${formatStrongImportDateRange(preview)}).\n\n${preview.exercisesMatched} exercises matched your LiftFlow library. ${preview.exercisesToCreate} new exercise${preview.exercisesToCreate === 1 ? '' : 's'} will be created. ${preview.duplicateWorkouts} duplicate workout${preview.duplicateWorkouts === 1 ? '' : 's'} will be skipped.${warningText}\n\nLiftFlow will open a full JSON safety backup before changing your data.`,
-      'Import',
-    );
-    if (!confirmed) return;
-
+    const plan = await new Promise<StrongImportPlan | null>((resolve) => setStrongReview({ text, snapshot, resolve }));
+    if (!plan) return;
+    const preview = plan.preview;
     await shareTextFile(
       `LiftFlow-before-Strong-import-${exportFileStamp()}.json`,
       buildLiftFlowBackup(snapshot),
       'application/json',
     );
-    await restoreState(plan.nextState);
-    showMessage(
-      'Strong import complete',
-      `${preview.workoutsReady} workouts were imported. ${preview.exercisesToCreate} exercises were created, ${preview.duplicateWorkouts} duplicates were skipped, and ${preview.invalidRows} invalid row${preview.invalidRows === 1 ? '' : 's'} were skipped. You can roll this import back from Settings.`,
-    );
+    await commitStrongHistoryChange(snapshot, plan);
+    showMessage('Strong import complete',
+      `${preview.workoutsReady} workouts added, ${preview.exercisesToCreate} exercises created and ${preview.duplicateWorkouts} duplicates skipped. Your workout plans, targets and unfinished workouts were not changed. Check sync status to confirm PostgreSQL has received your history.`);
   });
 
   const rollbackStrongImport = () => runAction('Strong rollback', async () => {
@@ -189,7 +215,7 @@ export default function SettingsScreen() {
       buildLiftFlowBackup(snapshot),
       'application/json',
     );
-    await restoreState(plan.nextState);
+    await commitStrongHistoryChange(snapshot, plan);
     showMessage('Strong import rolled back', `${plan.workoutsRemoved} workouts were removed successfully.`);
   });
 
@@ -244,6 +270,7 @@ export default function SettingsScreen() {
   };
 
   return (
+    <>
     <ScrollView contentContainerStyle={styles.content}>
       <SectionCard title="LiftFlow build">
         <SettingsRow
@@ -408,11 +435,12 @@ export default function SettingsScreen() {
 
       <SectionCard title="Export and backup">
         <SettingsRow label={busyAction === 'CSV export' ? 'Preparing CSV…' : 'Export workout history CSV'} detail="One row per recorded set; opens in Excel" onPress={exportCsv} disabled={Boolean(busyAction)} />
-        <SettingsRow label={busyAction === 'Backup export' ? 'Preparing backup…' : 'Export full JSON backup'} detail="Exercises, templates, active workout, and history" onPress={exportBackup} disabled={Boolean(busyAction)} />
-        <SettingsRow label={busyAction === 'Backup restore' ? 'Opening backup…' : 'Restore JSON backup'} detail="Validates the file before replacing current data" onPress={restoreBackup} disabled={Boolean(busyAction)} />
+        <SettingsRow label={busyAction === 'Backup export' ? 'Preparing backup…' : 'Export full JSON backup'} detail="All exercise definitions, plans, workout history and sets, unfinished workouts, progress data, and preferences" onPress={exportBackup} disabled={Boolean(busyAction)} />
+        <SettingsRow label={busyAction === 'Backup restore' ? 'Opening backup…' : 'Restore JSON backup'} detail="Replace all training data from a full LiftFlow backup" onPress={restoreBackup} disabled={Boolean(busyAction)} />
+        <SettingsRow label={busyAction === 'Workout plan import' ? 'Reading plan…' : 'Import workout plan (JSON)'} detail="Add routines and missing exercises without replacing history or progress" onPress={importPlan} disabled={Boolean(busyAction)} />
         <SettingsRow
           label={busyAction === 'Strong import' ? 'Reading Strong export…' : 'Import Strong CSV'}
-          detail="Imports workout dates, exercise history, chart data, and calculated PRs"
+          detail="Review matches and add workout history without changing saved plans"
           onPress={importStrongCsv}
           disabled={Boolean(busyAction)}
         />
@@ -444,6 +472,11 @@ export default function SettingsScreen() {
         <SettingsRow label="Self-hosted sync" detail="The next phase connects this installed app to the private Docker and PostgreSQL server." />
       </SectionCard>
     </ScrollView>
+    {strongReview ? (
+      <StrongImportReview text={strongReview.text} snapshot={strongReview.snapshot}
+        onCancel={() => finishStrongReview(null)} onConfirm={finishStrongReview} />
+    ) : null}
+    </>
   );
 }
 

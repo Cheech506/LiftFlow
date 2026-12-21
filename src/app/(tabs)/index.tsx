@@ -25,6 +25,7 @@ export default function HomeScreen() {
     completedWorkouts,
     exercises,
     templates,
+    folders,
     incompleteWorkouts,
     preferences,
     persistenceStatus,
@@ -61,7 +62,8 @@ export default function HomeScreen() {
     }),
   );
   const recentPrs = buildRecentPrs(exercises, completedWorkouts, '4w').slice(0, 3);
-  const activeTemplates = templates.filter((template) => !template.archived);
+  const archivedPlanNames = new Set(folders.filter((folder) => folder.archived).map((folder) => folder.name));
+  const activeTemplates = templates.filter((template) => !template.archived && !archivedPlanNames.has(template.folder));
   const recentlyUsedTemplateIds = completedWorkouts
     .filter((item) => item.sourceTemplateId)
     .sort((left, right) => getWorkoutDateTimestamp(right) - getWorkoutDateTimestamp(left))
@@ -88,7 +90,6 @@ export default function HomeScreen() {
       <View>
         <Text style={styles.eyebrow}>{formatToday()}</Text>
         <Text style={styles.hero}>Ready to train?</Text>
-        <Text style={styles.subhead}>Your workouts stay yours.</Text>
         <Text
           style={[
             styles.storageStatus,
@@ -129,7 +130,7 @@ export default function HomeScreen() {
             style={styles.flexButton}
           />
           <PrimaryButton
-            label="Choose Workout"
+            label="My Workouts"
             onPress={() => router.push('/workouts')}
             variant="secondary"
             style={styles.flexButton}
@@ -139,12 +140,9 @@ export default function HomeScreen() {
 
       {isFirstRun ? (
         <SectionCard title="Welcome to LiftFlow">
-          <Text style={styles.cardHeading}>Start clean—no fake workouts or analytics.</Text>
-          <Text style={styles.muted}>
-            Begin an empty workout, build a reusable template, or open Settings to import your Strong CSV. LiftFlow supports Weight & Reps, Bodyweight & Reps, Added Weight, Assisted Bodyweight, Reps Only, Duration, and Distance & Duration.
-          </Text>
+          <Text style={styles.muted}>Build your first training plan or import your existing workout history.</Text>
           <View style={styles.buttonRow}>
-            <PrimaryButton label="Build Template" onPress={() => router.push('/workouts')} style={styles.flexButton} />
+            <PrimaryButton label="Build a Workout" onPress={() => router.push('/workouts')} style={styles.flexButton} />
             <PrimaryButton label="Import Strong" onPress={() => router.push('/settings')} variant="secondary" style={styles.flexButton} />
           </View>
         </SectionCard>
@@ -168,8 +166,8 @@ export default function HomeScreen() {
           </View>
         ) : null) : (
           <View>
-            <Text style={styles.emptyTitle}>No templates yet</Text>
-            <Text style={styles.muted}>Create a workout template to keep your routine one tap away.</Text>
+            <Text style={styles.emptyTitle}>No saved workouts yet</Text>
+            <Text style={styles.muted}>Save a workout to start your routine in one tap.</Text>
           </View>
         )}
       </SectionCard>

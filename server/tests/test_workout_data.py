@@ -322,3 +322,56 @@ async def test_snapshot_requires_a_base_revision_even_for_initialization() -> No
         await service.replace_snapshot(OWNER_ID, request)
     assert error.value.status_code == 428
     assert error.value.detail["code"] == "base_revision_required"
+
+
+async def test_snapshot_flushes_every_parent_layer_before_its_children() -> None:
+    """Raw UUID foreign keys do not define SQLAlchemy ORM flush dependencies."""
+    class OrderedFlushSession:
+        def __init__(self) -> None:
+            self.pending = []
+            self.persisted = {"owner_accounts": {OWNER_ID}}
+
+        def add(self, model) -> None:
+            self.pending.append(model)
+
+        async def flush(self) -> None:
+            # Model PostgreSQL's immediate FK constraints without assuming
+            # SQLAlchemy happens to sort unrelated ORM mappers.
+            for model in self.pending:
+                for foreign_key in model.__table__.foreign_keys:
+                    value = getattr(model, foreign_key.parent.name)
+                    if value is not None:
+                        target = foreign_key.column.table.name
+                        assert value in self.persisted.get(target, set()), (
+                            f"{model.__tablename__}.{foreign_key.parent.name} "
+                            f"references unflushed {target}"
+                        )
+            for model in self.pending:
+                self.persisted.setdefault(model.__tablename__, set()).add(model.id)
+            self.pending.clear()
+
+    tables = snapshot_tables()
+    tables.workout_exercises.append(row(
+        8, "template:upper-a:exercise:planned-bench", "planned-bench",
+        {"id": "planned-bench", "name": "Bench Press", "exerciseDefinitionId": "bench",
+         "exerciseType": "Weight & Reps"},
+        parent_id="template:upper-a",
+    ))
+    tables.workout_sets.append(row(
+        9, "template:upper-a:exercise:planned-bench:set:planned-set", "planned-set",
+        {"id": "planned-set", "weight": 200, "reps": 6, "rir": 2, "completed": False},
+        parent_id="template:upper-a:exercise:planned-bench",
+    ))
+    session = OrderedFlushSession()
+    service = WorkoutDataService(
+        session=session,  # type: ignore[arg-type]
+        settings=Settings(_env_file=None, environment="test", postgres_password="test-password"),
+    )
+    await service._insert_snapshot(OWNER_ID, validate_snapshot_relationships(tables))
+    # replace_snapshot flushes the final set layer along with revision metadata.
+    await session.flush()
+    assert len(session.persisted["workout_folders"]) == 1
+    assert len(session.persisted["workout_templates"]) == 1
+    assert len(session.persisted["workout_sessions"]) == 1
+    assert len(session.persisted["workout_exercises"]) == 2
+    assert len(session.persisted["workout_sets"]) == 2

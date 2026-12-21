@@ -1,9 +1,8 @@
 import { useRouter } from 'expo-router';
 import { useMemo, useState } from 'react';
+import { Ionicons } from '@expo/vector-icons';
 import {
-  Alert,
   Modal,
-  Platform,
   Pressable,
   ScrollView,
   StyleSheet,
@@ -17,6 +16,7 @@ import {
   NUMERIC_KEYBOARD_ACCESSORY_ID,
 } from '@/components/KeyboardAwareModal';
 import { PrimaryButton } from '@/components/PrimaryButton';
+import { WorkoutNumberInput } from '@/components/WorkoutNumberInput';
 import { SectionCard } from '@/components/SectionCard';
 import { ExerciseDefinition, ExerciseType } from '@/constants/exercises';
 import { colors, radius, spacing } from '@/constants/theme';
@@ -41,7 +41,10 @@ import {
   type WorkoutMetricField,
 } from '@/lib/exerciseTracking';
 import { showPrototypeNotice } from '@/lib/prototypeNotice';
+import { confirmAction as askConfirmation } from '@/lib/settingsDialogs';
 import { createUuid } from '@/lib/ids';
+import { formatTargetRange, formatTargets, normalizeSetTargets, parseTargetRange, roleLabel, targetsFromPlanNotes, templateTargets, type SetRole, type SetTargets } from '@/lib/setTargets';
+import { makePlannedExercise, getWeekRoutineIds } from '@/lib/workoutPlanning';
 
 export default function WorkoutsScreen() {
   const router = useRouter();
@@ -71,7 +74,8 @@ export default function WorkoutsScreen() {
     restTimerSettings,
   } = useActiveWorkout();
   const [selectedTemplate, setSelectedTemplate] = useState<WorkoutTemplate | null>(null);
-  const [createVisible, setCreateVisible] = useState(false);
+  const [newWorkoutPlan, setNewWorkoutPlan] = useState<string | null>(null);
+  const [planFilter, setPlanFilter] = useState<string | null>(null);
   const [editingTemplate, setEditingTemplate] = useState<WorkoutTemplate | null>(null);
   const [templateActions, setTemplateActions] = useState<WorkoutTemplate | null>(null);
   const [folderActions, setFolderActions] = useState<WorkoutFolder | null>(null);
@@ -79,6 +83,7 @@ export default function WorkoutsScreen() {
   const [moveTarget, setMoveTarget] = useState<WorkoutTemplate | null>(null);
   const [showArchived, setShowArchived] = useState(false);
   const [query, setQuery] = useState('');
+  const loggedRoutineIds = useMemo(() => getWeekRoutineIds(completedWorkouts), [completedWorkouts]);
 
   const availableExercises = useMemo(
     () => exercises.filter((exercise) => !exercise.archived),
@@ -90,17 +95,19 @@ export default function WorkoutsScreen() {
     () => new Set(archivedFolders.map((folder) => folder.name)),
     [archivedFolders],
   );
+  const selectedPlan = planFilter !== null && (planFilter === '' || activeFolders.some((folder) => folder.name === planFilter)) ? planFilter : null;
   const activeTemplates = useMemo(() => {
     const normalizedQuery = query.trim().toLowerCase();
     return templates.filter((template) =>
       !template.archived &&
       !archivedFolderNames.has(template.folder) &&
+      (selectedPlan === null || template.folder === selectedPlan) &&
       (!normalizedQuery ||
         template.name.toLowerCase().includes(normalizedQuery) ||
         template.folder.toLowerCase().includes(normalizedQuery) ||
         template.exercises.some((exercise) => exercise.name.toLowerCase().includes(normalizedQuery))),
     );
-  }, [archivedFolderNames, query, templates]);
+  }, [archivedFolderNames, query, selectedPlan, templates]);
   const archivedTemplates = useMemo(
     () => templates.filter((template) => template.archived && !archivedFolderNames.has(template.folder)),
     [archivedFolderNames, templates],
@@ -114,7 +121,7 @@ export default function WorkoutsScreen() {
       .filter((item) => item.sourceTemplateId)
       .sort((left, right) => right.startedAt - left.startedAt)
       .map((item) => item.sourceTemplateId as string);
-    return [...usedIds.map((id) => activeTemplates.find((template) => template.id === id)), ...activeTemplates]
+    return usedIds.map((id) => activeTemplates.find((template) => template.id === id))
       .filter((template, index, list) =>
         Boolean(template) && list.findIndex((candidate) => candidate?.id === template?.id) === index,
       )
@@ -184,9 +191,14 @@ export default function WorkoutsScreen() {
     }
 
     const template = createTemplate(input);
-    setCreateVisible(false);
+    if (!template) {
+      showPrototypeNotice('Workout could not be saved', 'Give your workout a name and add at least one set and exercise.');
+      return false;
+    }
+    setNewWorkoutPlan(null);
+    setQuery('');
+    setPlanFilter(template.folder || null);
     setSelectedTemplate(null);
-    setEditingTemplate(template);
     return true;
   };
 
@@ -217,7 +229,9 @@ export default function WorkoutsScreen() {
     }
 
     setEditingTemplate(null);
-    setSelectedTemplate(updated);
+    setQuery('');
+    setPlanFilter(updated.folder || null);
+    setSelectedTemplate(null);
     return true;
   };
 
@@ -273,6 +287,8 @@ export default function WorkoutsScreen() {
         return false;
       }
       setFolderEditor(null);
+      setPlanFilter(created.name);
+      setQuery('');
       return true;
     }
     if (!folderEditor) return false;
@@ -304,13 +320,28 @@ export default function WorkoutsScreen() {
   return (
     <>
       <ScrollView contentContainerStyle={styles.content} keyboardShouldPersistTaps="handled">
-        <PrimaryButton label="Start Empty Workout" onPress={startEmpty} />
+        <View style={styles.workoutHero}>
+          <Text style={styles.heroTitle}>Your training</Text>
+          <PrimaryButton label={workout ? 'Resume Active Workout' : 'Start Empty Workout'} onPress={workout ? () => router.push('/active-workout') : startEmpty} />
+          <View style={styles.twoButtonRow}>
+            <PrimaryButton label="+ New Plan" variant="secondary" style={styles.halfButton} onPress={() => setFolderEditor('new')} />
+            <PrimaryButton label="+ New Workout" style={styles.halfButton} onPress={() => setNewWorkoutPlan(selectedPlan ?? '')} />
+          </View>
+        </View>
+
+        <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.planFilterRow}>
+          {[{ name: 'All plans', value: null }, ...activeFolders.map((folder) => ({ name: folder.name, value: folder.name })), { name: 'Unfiled', value: '' }].map((choice) => (
+            <Pressable key={choice.value === null ? 'all' : `plan-${choice.value}`} accessibilityRole="button" accessibilityState={{ selected: selectedPlan === choice.value }} onPress={() => setPlanFilter(choice.value)} style={[styles.planChip, selectedPlan === choice.value && styles.planChipSelected]}>
+              <Text style={[styles.planChipLabel, selectedPlan === choice.value && styles.planChipLabelSelected]}>{choice.name}</Text>
+            </Pressable>
+          ))}
+        </ScrollView>
 
         <TextInput
-          accessibilityLabel="Search workout templates"
+          accessibilityLabel="Search workouts"
           value={query}
           onChangeText={setQuery}
-          placeholder="Search templates, folders, or exercises"
+          placeholder="Search workouts, plans, or exercises"
           placeholderTextColor={colors.textMuted}
           style={styles.search}
         />
@@ -341,7 +372,7 @@ export default function WorkoutsScreen() {
           </SectionCard>
         ) : null}
 
-        {recentTemplates.length > 0 ? (
+        {recentTemplates.length > 0 && selectedPlan === null && !query.trim() ? (
           <SectionCard title="Recent">
             {recentTemplates.map((template) => (
               <WorkoutRow
@@ -355,8 +386,11 @@ export default function WorkoutsScreen() {
           </SectionCard>
         ) : null}
 
-        {activeFolders.map((folder) => {
+        {activeFolders.filter((folder) => selectedPlan === null || selectedPlan === folder.name).map((folder) => {
           const folderTemplates = activeTemplates.filter((template) => template.folder === folder.name);
+          const allFolderTemplates = templates.filter((template) => !template.archived && template.folder === folder.name);
+          if (query.trim() && folderTemplates.length === 0) return null;
+          const logged = allFolderTemplates.filter((template) => loggedRoutineIds.has(template.id)).length;
           return (
             <SectionCard
               key={folder.id}
@@ -373,6 +407,17 @@ export default function WorkoutsScreen() {
                 </Pressable>
               }
             >
+              <View style={styles.planSummary}>
+                <View style={styles.planSummaryCopy}>
+                  <Text style={styles.planCount}>{allFolderTemplates.length} workout{allFolderTemplates.length === 1 ? '' : 's'}</Text>
+                  <Text style={styles.workoutDetail}>{logged} of {allFolderTemplates.length} logged this week</Text>
+                </View>
+                <Pressable accessibilityRole="button" accessibilityLabel={`Add workout to ${folder.name}`} onPress={() => setNewWorkoutPlan(folder.name)} style={styles.planAddButton}>
+                  <Ionicons name="add" size={19} color={colors.primary} />
+                  <Text style={styles.planAddText}>Workout</Text>
+                </Pressable>
+              </View>
+              {allFolderTemplates.length > 0 ? <View style={styles.planProgressTrack}><View style={[styles.planProgressFill, { width: `${Math.round(logged / allFolderTemplates.length * 100)}%` }]} /></View> : null}
               {folderTemplates.length > 0 ? folderTemplates.map((template) => (
                 <WorkoutRow
                   key={template.id}
@@ -380,14 +425,15 @@ export default function WorkoutsScreen() {
                   onPreview={() => setSelectedTemplate(template)}
                   onManage={() => setTemplateActions(template)}
                   onStart={() => begin(template)}
+                  logged={loggedRoutineIds.has(template.id)}
                 />
-              )) : <Text style={styles.emptyFolderText}>No templates in this folder yet.</Text>}
+              )) : <Text style={styles.emptyFolderText}>Add your first workout to this plan.</Text>}
             </SectionCard>
           );
         })}
 
         {unfiledTemplates.length > 0 ? (
-          <SectionCard title="Unfiled Templates">
+          <SectionCard title="Unfiled Workouts">
             {unfiledTemplates.map((template) => (
               <WorkoutRow
                 key={template.id}
@@ -401,19 +447,22 @@ export default function WorkoutsScreen() {
         ) : null}
 
         {query.trim() && activeTemplates.length === 0 ? (
-          <SectionCard title="No matching templates">
+          <SectionCard title="No matching workouts">
             <Text style={styles.emptyFolderText}>Try another search or clear the search field.</Text>
             <PrimaryButton label="Clear Search" onPress={() => setQuery('')} variant="secondary" />
           </SectionCard>
         ) : null}
 
-        <PrimaryButton label="+ New Folder" onPress={() => setFolderEditor('new')} variant="secondary" />
-        <PrimaryButton label="+ New Template" onPress={() => setCreateVisible(true)} variant="secondary" />
+        {activeFolders.length === 0 && unfiledTemplates.length === 0 && !query.trim() ? (
+          <SectionCard title="No saved workouts">
+            <Text style={styles.workoutDetail}>Create a plan for your training split, or save a standalone workout.</Text>
+          </SectionCard>
+        ) : null}
 
         {archivedTemplates.length > 0 ? (
-          <SectionCard title={`Archived Templates · ${archivedTemplates.length}`}>
+          <SectionCard title={`Archived Workouts · ${archivedTemplates.length}`}>
             <PrimaryButton
-              label={showArchived ? 'Hide Archived Templates' : 'Show Archived Templates'}
+              label={showArchived ? 'Hide Archived Workouts' : 'Show Archived Workouts'}
               onPress={() => setShowArchived((current) => !current)}
               variant="secondary"
             />
@@ -435,7 +484,7 @@ export default function WorkoutsScreen() {
         ) : null}
 
         {archivedFolders.length > 0 ? (
-          <SectionCard title={`Archived Folders · ${archivedFolders.length}`}>
+          <SectionCard title={`Archived Plans · ${archivedFolders.length}`}>
             {archivedFolders.map((folder) => {
               const count = templates.filter((template) => template.folder === folder.name).length;
               return (
@@ -465,7 +514,6 @@ export default function WorkoutsScreen() {
         onClose={() => setSelectedTemplate(null)}
         onStart={() => selectedTemplate && begin(selectedTemplate)}
         onEdit={() => selectedTemplate && editTemplate(selectedTemplate)}
-        onDelete={() => selectedTemplate && removeTemplate(selectedTemplate)}
         onHistory={() => {
           if (!selectedTemplate) return;
           const templateId = selectedTemplate.id;
@@ -506,7 +554,10 @@ export default function WorkoutsScreen() {
       <FolderActionsModal
         folder={folderActions}
         onClose={() => setFolderActions(null)}
-        onRename={() => folderActions && setFolderEditor(folderActions)}
+        onRename={() => {
+          if (folderActions) setFolderEditor(folderActions);
+          setFolderActions(null);
+        }}
         onMoveUp={() => {
           if (!folderActions) return;
           moveFolder(folderActions.id, 'up');
@@ -525,13 +576,14 @@ export default function WorkoutsScreen() {
         onDelete={() => folderActions && removeFolder(folderActions)}
       />
 
-      <FolderNameModal
+      {folderEditor ? <FolderNameModal
+        key={folderEditor === 'new' ? 'new' : folderEditor.id}
         mode={folderEditor === 'new' ? 'create' : 'rename'}
         folder={folderEditor === 'new' ? null : folderEditor}
-        visible={Boolean(folderEditor)}
+        visible
         onClose={() => setFolderEditor(null)}
         onSave={saveFolder}
-      />
+      /> : null}
 
       <MoveTemplateModal
         template={moveTarget}
@@ -544,21 +596,17 @@ export default function WorkoutsScreen() {
         }}
       />
 
-      <CreateTemplateModal
+      {newWorkoutPlan !== null || editingTemplate ? <TemplateEditorModal
+        key={editingTemplate?.id ?? 'new-workout'}
         exercises={availableExercises}
-        visible={createVisible}
-        onClose={() => setCreateVisible(false)}
-        onCreateExercise={saveExercise}
-        onSave={saveTemplate}
-      />
-
-      <TemplateEditorModal
-        exercises={availableExercises}
+        folders={activeFolders}
         template={editingTemplate}
+        initialFolder={newWorkoutPlan ?? ''}
         globalDefaultRestSeconds={restTimerSettings.defaultSeconds}
-        onClose={() => setEditingTemplate(null)}
-        onSave={saveUpdatedTemplate}
-      />
+        onCreateExercise={saveExercise}
+        onClose={() => { setNewWorkoutPlan(null); setEditingTemplate(null); }}
+        onSave={(draft) => editingTemplate ? saveUpdatedTemplate({ ...draft, id: editingTemplate.id }) : saveTemplate(draft)}
+      /> : null}
     </>
   );
 }
@@ -568,11 +616,13 @@ function WorkoutRow({
   onPreview,
   onManage,
   onStart,
+  logged = false,
 }: {
   template: WorkoutTemplate;
   onPreview: () => void;
   onManage: () => void;
   onStart: () => void;
+  logged?: boolean;
 }) {
   return (
     <View style={styles.workoutRow}>
@@ -582,9 +632,9 @@ function WorkoutRow({
         onPress={onPreview}
         style={({ pressed }) => [styles.workoutCopy, pressed && styles.pressed]}
       >
-        <Text style={styles.workoutName}>{template.name}</Text>
+        <View style={styles.workoutNameRow}><Text style={styles.workoutName}>{template.name}</Text>{logged ? <Ionicons accessibilityLabel="Logged this week" name="checkmark-circle" color={colors.primary} size={17} /> : null}</View>
         <Text style={styles.workoutDetail}>{template.detail}</Text>
-        <Text style={styles.previewHint}>Tap for preview</Text>
+        <Text style={styles.workoutDetail} numberOfLines={2}>{template.exercises.slice(0, 3).map((exercise) => exercise.name).join(' · ')}{template.exercises.length > 3 ? ` +${template.exercises.length - 3}` : ''}</Text>
       </Pressable>
       <Pressable
         accessibilityRole="button"
@@ -606,7 +656,6 @@ function TemplatePreviewModal({
   onClose,
   onStart,
   onEdit,
-  onDelete,
   onHistory,
 }: {
   template: WorkoutTemplate | null;
@@ -614,7 +663,6 @@ function TemplatePreviewModal({
   onClose: () => void;
   onStart: () => void;
   onEdit: () => void;
-  onDelete: () => void;
   onHistory: () => void;
 }) {
   return (
@@ -624,7 +672,7 @@ function TemplatePreviewModal({
           {template ? (
             <>
               <Text style={styles.modalTitle}>{template.name}</Text>
-              <Text style={styles.folder}>{template.folder}</Text>
+              {template.folder ? <Text style={styles.folder}>{template.folder}</Text> : null}
               <Text style={styles.modalDetail}>{template.detail}</Text>
               <ScrollView style={styles.exerciseList}>
                 {template.exercises.map((exercise) => (
@@ -639,10 +687,11 @@ function TemplatePreviewModal({
                   </View>
                 ))}
               </ScrollView>
-              <PrimaryButton label={`Workout History (${historyCount})`} onPress={onHistory} variant="secondary" />
-              <PrimaryButton label="Edit Template" onPress={onEdit} variant="secondary" />
+              <View style={styles.twoButtonRow}>
+                <PrimaryButton label={`History (${historyCount})`} onPress={onHistory} variant="secondary" style={styles.halfButton} />
+                <PrimaryButton label="Edit Workout" onPress={onEdit} variant="secondary" style={styles.halfButton} />
+              </View>
               <PrimaryButton label="Start Workout" onPress={onStart} />
-              <PrimaryButton label="Delete Template" onPress={onDelete} variant="danger" />
               <PrimaryButton label="Close" onPress={onClose} variant="secondary" />
             </>
           ) : null}
@@ -683,16 +732,16 @@ function TemplateActionsModal({
             <>
               <Text style={styles.actionsTitle}>{template.name}</Text>
               <Text style={styles.actionsSubtitle}>{template.folder}</Text>
-              <PrimaryButton label="Preview Template" onPress={onPreview} variant="secondary" />
-              <PrimaryButton label="Edit Template" onPress={onEdit} />
-              <PrimaryButton label="Duplicate Template" onPress={onDuplicate} variant="secondary" />
-              <PrimaryButton label="Move to Folder" onPress={onMove} variant="secondary" />
+              <PrimaryButton label="Preview Workout" onPress={onPreview} variant="secondary" />
+              <PrimaryButton label="Edit Workout" onPress={onEdit} />
+              <PrimaryButton label="Duplicate Workout" onPress={onDuplicate} variant="secondary" />
+              <PrimaryButton label="Move to Plan" onPress={onMove} variant="secondary" />
               <View style={styles.twoButtonRow}>
                 <PrimaryButton label="Move Up" onPress={onMoveUp} variant="secondary" style={styles.halfButton} />
                 <PrimaryButton label="Move Down" onPress={onMoveDown} variant="secondary" style={styles.halfButton} />
               </View>
-              <PrimaryButton label="Archive Template" onPress={onArchive} variant="secondary" />
-              <PrimaryButton label="Delete Template" onPress={onDelete} variant="danger" />
+              <PrimaryButton label="Archive Workout" onPress={onArchive} variant="secondary" />
+              <PrimaryButton label="Delete Saved Workout" onPress={onDelete} variant="danger" />
               <PrimaryButton label="Cancel" onPress={onClose} variant="secondary" />
             </>
           ) : null}
@@ -718,14 +767,14 @@ function FolderActionsModal({ folder, onClose, onRename, onMoveUp, onMoveDown, o
           {folder ? (
             <>
               <Text style={styles.actionsTitle}>{folder.name}</Text>
-              <Text style={styles.actionsSubtitle}>Folder controls</Text>
-              <PrimaryButton label="Rename Folder" onPress={onRename} />
+              <Text style={styles.actionsSubtitle}>Plan controls</Text>
+              <PrimaryButton label="Rename Plan" onPress={onRename} />
               <View style={styles.twoButtonRow}>
                 <PrimaryButton label="Move Up" onPress={onMoveUp} variant="secondary" style={styles.halfButton} />
                 <PrimaryButton label="Move Down" onPress={onMoveDown} variant="secondary" style={styles.halfButton} />
               </View>
-              <PrimaryButton label="Archive Folder" onPress={onArchive} variant="secondary" />
-              <PrimaryButton label="Delete Empty Folder" onPress={onDelete} variant="danger" />
+              <PrimaryButton label="Archive Plan" onPress={onArchive} variant="secondary" />
+              <PrimaryButton label="Delete Empty Plan" onPress={onDelete} variant="danger" />
               <PrimaryButton label="Cancel" onPress={onClose} variant="secondary" />
             </>
           ) : null}
@@ -742,13 +791,13 @@ function FolderNameModal({ mode, folder, visible, onClose, onSave }: {
   onClose: () => void;
   onSave: (name: string) => boolean;
 }) {
-  const [name, setName] = useState('');
-  const value = visible && mode === 'rename' && !name ? folder?.name ?? '' : name;
+  const [name, setName] = useState(folder?.name ?? '');
+  const value = name;
   const close = () => { setName(''); onClose(); };
   return (
     <KeyboardAwareModal visible={visible} onClose={close} cardStyle={styles.smallModalCard}>
-      <Text style={styles.modalTitle}>{mode === 'create' ? 'New Folder' : 'Rename Folder'}</Text>
-      <Text style={styles.modalDetail}>Folders organize templates without changing workout history.</Text>
+      <Text style={styles.modalTitle}>{mode === 'create' ? 'New Plan' : 'Rename Plan'}</Text>
+      <Text style={styles.modalDetail}>Give your training split a name. Add reusable workouts inside it.</Text>
       <TextInput
         value={value}
         onChangeText={setName}
@@ -757,7 +806,7 @@ function FolderNameModal({ mode, folder, visible, onClose, onSave }: {
         autoFocus
         style={styles.formInput}
       />
-      <PrimaryButton label={mode === 'create' ? 'Create Folder' : 'Save Folder Name'} onPress={() => { if (onSave(value)) setName(''); }} />
+      <PrimaryButton label={mode === 'create' ? 'Create Plan' : 'Save Plan Name'} onPress={() => { if (onSave(value)) setName(''); }} />
       <PrimaryButton label="Cancel" onPress={close} variant="secondary" />
     </KeyboardAwareModal>
   );
@@ -776,7 +825,7 @@ function MoveTemplateModal({ template, folders, onClose, onMove }: {
           {template ? (
             <>
               <Text style={styles.actionsTitle}>Move {template.name}</Text>
-              <Text style={styles.actionsSubtitle}>Current folder: {template.folder || 'Unfiled'}</Text>
+              <Text style={styles.actionsSubtitle}>Current plan: {template.folder || 'Unfiled'}</Text>
               <ScrollView style={styles.folderChoiceList}>
                 <Pressable
                   disabled={!template.folder}
@@ -816,24 +865,22 @@ function MoveTemplateModal({ template, folders, onClose, onMove }: {
     </Modal>
   );
 }
-function CreateTemplateModal({
+function BuilderExercisePicker({
   exercises,
-  visible,
-  onClose,
+  onCancel,
   onCreateExercise,
-  onSave,
+  onAdd,
 }: {
   exercises: ExerciseDefinition[];
-  visible: boolean;
-  onClose: () => void;
+  onCancel: () => void;
   onCreateExercise: (input: CreateExerciseInput) => ExerciseDefinition | null;
-  onSave: (input: CreateTemplateInput) => boolean;
+  onAdd: (definitions: ExerciseDefinition[], setCount: number) => void;
 }) {
-  const [name, setName] = useState('');
-  const [folder, setFolder] = useState('');
   const [query, setQuery] = useState('');
-  const [selectedExerciseIds, setSelectedExerciseIds] = useState<string[]>([]);
+  const [selectedDefinitions, setSelectedDefinitions] = useState<ExerciseDefinition[]>([]);
+  const selectedExerciseIds = selectedDefinitions.map((item) => item.id);
   const [setCount, setSetCount] = useState(3);
+  const [libraryFilter, setLibraryFilter] = useState<'all' | 'favorites' | 'custom'>('all');
   const [showCreateExercise, setShowCreateExercise] = useState(false);
   const [newExerciseName, setNewExerciseName] = useState('');
   const [newPrimaryMuscle, setNewPrimaryMuscle] = useState('Other');
@@ -848,13 +895,11 @@ function CreateTemplateModal({
 
   const filteredExercises = useMemo(() => {
     const normalized = query.trim().toLowerCase();
-    if (!normalized) return exercises;
-    return exercises.filter(
-      (exercise) =>
-        exercise.name.toLowerCase().includes(normalized) ||
-        exercise.detail.toLowerCase().includes(normalized),
-    );
-  }, [exercises, query]);
+    return exercises.filter((exercise) =>
+      (libraryFilter === 'all' || (libraryFilter === 'favorites' ? exercise.favorite : exercise.isCustom)) &&
+      (!normalized || `${exercise.name} ${exercise.detail} ${exercise.primaryMuscle} ${exercise.equipment}`.toLowerCase().includes(normalized)),
+    ).sort((a, b) => a.name.localeCompare(b.name));
+  }, [exercises, query, libraryFilter]);
 
   const resetExerciseDraft = () => {
     setNewExerciseName('');
@@ -867,24 +912,10 @@ function CreateTemplateModal({
     setNewDefaultDistance('');
   };
 
-  const closeAndReset = () => {
-    setName('');
-    setFolder('');
-    setQuery('');
-    setSelectedExerciseIds([]);
-    setSetCount(3);
-    setShowCreateExercise(false);
-    setCreatedMessage(null);
-    resetExerciseDraft();
-    onClose();
-  };
-
-  const toggleExercise = (exerciseId: string) => {
-    setSelectedExerciseIds((current) =>
-      current.includes(exerciseId)
-        ? current.filter((id) => id !== exerciseId)
-        : [...current, exerciseId],
-    );
+  const toggleExercise = (definition: ExerciseDefinition) => {
+    setSelectedDefinitions((current) => current.some((item) => item.id === definition.id)
+      ? current.filter((item) => item.id !== definition.id)
+      : [...current, definition]);
   };
 
   const submitNewExercise = () => {
@@ -950,62 +981,28 @@ function CreateTemplateModal({
 
     if (!created) return;
 
-    setSelectedExerciseIds((current) =>
-      current.includes(created.id) ? current : [...current, created.id],
-    );
+    setSelectedDefinitions((current) => current.some((item) => item.id === created.id) ? current : [...current, created]);
     setQuery('');
-    setCreatedMessage(`${created.name} was created and added to this template.`);
+    setCreatedMessage(`${created.name} saved to your exercise library and selected.`);
     setShowCreateExercise(false);
     resetExerciseDraft();
   };
 
-  const submit = () => {
-    if (!name.trim()) {
-      showPrototypeNotice('Template name required', 'Enter a name for the workout template.');
-      return;
-    }
-    if (selectedExerciseIds.length === 0) {
-      showPrototypeNotice('Choose exercises', 'Select at least one exercise for the template.');
-      return;
-    }
-
-    const saved = onSave({
-      name,
-      folder,
-      exerciseIds: selectedExerciseIds,
-      setCount,
-    });
-
-    if (saved) closeAndReset();
-  };
-
   return (
-    <KeyboardAwareModal
-      visible={visible}
-      onClose={closeAndReset}
-      cardStyle={styles.createModalCard}
-      contentContainerStyle={styles.createModalContent}
-    >
-      <Text style={styles.modalTitle}>New Template</Text>
-      <Text style={styles.modalDetail}>
-        Choose a name, optional folder, exercises, and the starting number of sets.
-      </Text>
-
-      <FormField
-        label="Template name"
-        value={name}
-        onChangeText={setName}
-        placeholder="Upper A"
-      />
-      <FormField
-        label="Folder / split (optional)"
-        value={folder}
-        onChangeText={setFolder}
-        placeholder="Upper / Lower"
-      />
-
+    <>
+      <Text style={styles.modalTitle}>Add exercises</Text>
+      <Text style={styles.modalDetail}>Choose exercises in training order.</Text>
+      {selectedDefinitions.length ? <View style={styles.selectedChips}>{selectedDefinitions.map((item, index) => (
+        <Pressable key={item.id} accessibilityRole="button" accessibilityLabel={`Remove ${item.name} from selection`} onPress={() => toggleExercise(item)} style={styles.selectedChip}>
+          <Text style={styles.selectedChipText}>{index + 1}. {item.name} ×</Text>
+        </Pressable>
+      ))}</View> : null}
+      <View style={styles.twoButtonRow}>
+        <PrimaryButton label="Back" onPress={onCancel} variant="secondary" style={styles.halfButton} />
+        <PrimaryButton label={`Add ${selectedDefinitions.length} exercise${selectedDefinitions.length === 1 ? '' : 's'}`} onPress={() => onAdd(selectedDefinitions, setCount)} disabled={!selectedDefinitions.length} style={styles.halfButton} />
+      </View>
       <View style={styles.fieldGroup}>
-        <Text style={styles.fieldLabel}>Sets per exercise</Text>
+        <Text style={styles.fieldLabel}>Starting sets per exercise</Text>
         <View style={styles.stepper}>
           <Pressable
             accessibilityRole="button"
@@ -1032,12 +1029,15 @@ function CreateTemplateModal({
         <TextInput
           value={query}
           onChangeText={setQuery}
-          placeholder="Search exercises..."
+          placeholder="Search name, muscle, equipment…"
           placeholderTextColor={colors.textMuted}
           style={styles.formInput}
         />
       </View>
 
+      <View style={styles.selectedChips}>
+        {(['all', 'favorites', 'custom'] as const).map((filter) => <Pressable key={filter} accessibilityRole="button" accessibilityState={{ selected: libraryFilter === filter }} onPress={() => setLibraryFilter(filter)} style={[styles.planChip, libraryFilter === filter && styles.planChipSelected]}><Text style={[styles.planChipLabel, libraryFilter === filter && styles.planChipLabelSelected]}>{filter === 'all' ? 'All' : filter === 'favorites' ? 'Favorites' : 'My exercises'}</Text></Pressable>)}
+      </View>
       <PrimaryButton
         label={showCreateExercise ? 'Hide New Exercise Form' : '+ Create New Exercise'}
         onPress={() => {
@@ -1152,7 +1152,7 @@ function CreateTemplateModal({
               accessibilityRole="checkbox"
               accessibilityState={{ checked: selected }}
               key={exercise.id}
-              onPress={() => toggleExercise(exercise.id)}
+              onPress={() => toggleExercise(exercise)}
               style={({ pressed }) => [
                 styles.selectionRow,
                 selected && styles.selectionRowSelected,
@@ -1174,51 +1174,35 @@ function CreateTemplateModal({
         })}
       </View>
 
-      <PrimaryButton label="Create Template" onPress={submit} />
-      <PrimaryButton label="Cancel" onPress={closeAndReset} variant="secondary" />
-    </KeyboardAwareModal>
+      {filteredExercises.length === 0 ? <Text style={styles.emptyFolderText}>No exercises match. Change the filter or create a new exercise.</Text> : null}
+      <PrimaryButton label={`Add ${selectedDefinitions.length} exercise${selectedDefinitions.length === 1 ? '' : 's'}`} onPress={() => onAdd(selectedDefinitions, setCount)} disabled={!selectedDefinitions.length} />
+    </>
   );
 }
 
 function TemplateEditorModal({
   exercises,
+  folders,
   template,
+  initialFolder,
   globalDefaultRestSeconds,
+  onCreateExercise,
   onClose,
   onSave,
 }: {
   exercises: ExerciseDefinition[];
+  folders: WorkoutFolder[];
   template: WorkoutTemplate | null;
+  initialFolder: string;
   globalDefaultRestSeconds: number;
+  onCreateExercise: (input: CreateExerciseInput) => ExerciseDefinition | null;
   onClose: () => void;
-  onSave: (input: UpdateTemplateInput) => boolean;
+  onSave: (input: CreateTemplateInput) => boolean;
 }) {
-  const [name, setName] = useState('');
-  const [folder, setFolder] = useState('');
-  const [draftExercises, setDraftExercises] = useState<WorkoutExercise[]>([]);
+  const [name, setName] = useState(template?.name ?? '');
+  const [folder, setFolder] = useState(template?.folder ?? initialFolder);
+  const [draftExercises, setDraftExercises] = useState<WorkoutExercise[]>(() => template?.exercises.map((exercise) => ({ ...exercise, sets: exercise.sets.map((set) => ({ ...set, setType: set.setType ?? 'normal' })) })) ?? []);
   const [pickerOpen, setPickerOpen] = useState(false);
-  const [query, setQuery] = useState('');
-
-  const resetFromTemplate = (nextTemplate: WorkoutTemplate | null) => {
-    setName(nextTemplate?.name ?? '');
-    setFolder(nextTemplate?.folder ?? '');
-    setDraftExercises(
-      nextTemplate?.exercises.map((exercise) => ({
-        ...exercise,
-        sets: exercise.sets.map((set) => ({
-          ...set,
-          setType: set.setType ?? 'normal',
-        })),
-      })) ?? [],
-    );
-    setPickerOpen(false);
-    setQuery('');
-  };
-
-  const visible = Boolean(template);
-
-  // Modal content is recreated whenever the selected template changes through this key.
-  const editorKey = template?.id ?? 'closed';
 
   const updateSet = (
     exerciseId: string,
@@ -1234,8 +1218,8 @@ function TemplateEditorModal({
               ...exercise,
               sets: exercise.sets.map((set) => {
                 if (set.id !== setId) return set;
-                if (field === 'rpe') return { ...set, rpe: value, rir: undefined };
-                if (field === 'rir') return { ...set, rir: value, rpe: undefined };
+                if (field === 'rpe') return { ...set, rpe: value === undefined ? undefined : Math.min(10, value), rir: undefined };
+                if (field === 'rir') return { ...set, rir: value === undefined ? undefined : Math.min(10, value), rpe: undefined };
                 return { ...set, [field]: value };
               }),
             },
@@ -1243,22 +1227,12 @@ function TemplateEditorModal({
     );
   };
 
-  const cycleEffort = (exerciseId: string, setId: string) => {
-    setDraftExercises((current) =>
-      current.map((exercise) =>
-        exercise.id !== exerciseId
-          ? exercise
-          : {
-              ...exercise,
-              sets: exercise.sets.map((set) => {
-                if (set.id !== setId) return set;
-                if (set.rpe !== undefined) return { ...set, rpe: undefined, rir: 2 };
-                if (set.rir !== undefined) return { ...set, rpe: undefined, rir: undefined };
-                return { ...set, rpe: 8, rir: undefined };
-              }),
-            },
-      ),
-    );
+  const [targetEditor, setTargetEditor] = useState<string | null>(null);
+  const saveTargets = (exerciseId: string, setId: string, setRole: SetRole | undefined, targets: SetTargets | undefined) => {
+    setDraftExercises(current => current.map(exercise => exercise.id !== exerciseId ? exercise : {
+      ...exercise, sets: exercise.sets.map(set => set.id !== setId ? set : { ...set, setRole, targets, rpe: undefined, rir: undefined }),
+    }));
+    setTargetEditor(null);
   };
 
   const toggleSetType = (exerciseId: string, setId: string) => {
@@ -1272,7 +1246,8 @@ function TemplateEditorModal({
                 set.id === setId
                   ? {
                       ...set,
-                      setType: (set.setType ?? 'normal') === 'warmup' ? 'normal' : 'warmup',
+                      setType: nextSetType(set.setType),
+                      setRole: undefined,
                     }
                   : set,
               ),
@@ -1305,8 +1280,8 @@ function TemplateEditorModal({
               reps: last?.reps,
               durationSeconds: last?.durationSeconds,
               distance: last?.distance,
-              rpe: last?.rpe,
-              rir: last?.rir,
+              targets: last ? templateTargets(last) : undefined,
+              setRole: last?.setRole === 'backoff' ? 'backoff' : undefined,
               setType: 'normal',
               completed: false,
             },
@@ -1344,6 +1319,7 @@ function TemplateEditorModal({
   };
 
   const removeExerciseFromTemplate = (exerciseId: string) => {
+    setTargetEditor(null);
     setDraftExercises((current) => normalizeDraftSupersets(current.filter((exercise) => exercise.id !== exerciseId)));
   };
 
@@ -1368,90 +1344,68 @@ function TemplateEditorModal({
     });
   };
 
-  const addExerciseToTemplate = (definition: ExerciseDefinition) => {
-    if (draftExercises.some((exercise) => exercise.name === definition.name)) return;
+  const addExercisesToTemplate = (definitions: ExerciseDefinition[], setCount: number) => {
     setDraftExercises((current) => [
       ...current,
-      {
-        id: createUuid(),
-        exerciseDefinitionId: definition.id,
-        name: definition.name,
-        exerciseType: definition.exerciseType,
-        restSeconds: definition.defaultRestSeconds ?? globalDefaultRestSeconds,
-        sets: Array.from({ length: 3 }, (_, index) => ({
-          id: createUuid(),
-          weight: exerciseTypeUsesWeight(definition.exerciseType)
-            ? definition.defaultWeight
-            : undefined,
-          reps: exerciseTypeUsesReps(definition.exerciseType)
-            ? definition.defaultReps ?? 8
-            : undefined,
-          durationSeconds: exerciseTypeUsesDuration(definition.exerciseType)
-            ? definition.defaultDurationSeconds ?? 60
-            : undefined,
-          distance: exerciseTypeUsesDistance(definition.exerciseType)
-            ? definition.defaultDistance
-            : undefined,
-          setType: 'normal',
-          completed: false,
-        })),
-      },
+      ...definitions.filter((definition) => !current.some((exercise) => exercise.exerciseDefinitionId === definition.id || exercise.name === definition.name))
+        .map((definition) => makePlannedExercise(definition, globalDefaultRestSeconds, setCount)),
     ]);
     setPickerOpen(false);
-    setQuery('');
   };
 
-  const filteredExercises = useMemo(() => {
-    const normalized = query.trim().toLowerCase();
-    return exercises.filter(
-      (exercise) =>
-        !draftExercises.some((draft) => draft.name === exercise.name) &&
-        (!normalized ||
-          exercise.name.toLowerCase().includes(normalized) ||
-          exercise.detail.toLowerCase().includes(normalized)),
-    );
-  }, [draftExercises, exercises, query]);
+  const availableDefinitions = exercises.filter((definition) => !draftExercises.some((exercise) => exercise.exerciseDefinitionId === definition.id || exercise.name === definition.name));
+  const plannedSets = draftExercises.reduce((total, exercise) => total + exercise.sets.length, 0);
+  const initialDraft = useMemo(() => JSON.stringify({ name: template?.name ?? '', folder: template?.folder ?? initialFolder, exercises: template?.exercises.map((exercise) => ({ ...exercise, sets: exercise.sets.map((set) => ({ ...set, setType: set.setType ?? 'normal' })) })) ?? [] }), [template, initialFolder]);
+  const closeEditor = async () => {
+    if (JSON.stringify({ name, folder, exercises: draftExercises }) === initialDraft ||
+      await askConfirmation('Discard unsaved changes?', 'Your saved workouts and history will stay unchanged. Any custom exercises you explicitly created will remain in your library.', 'Discard', true)) onClose();
+  };
 
   const submit = () => {
-    if (!template) return;
     if (!name.trim()) {
-      showPrototypeNotice('Template name required', 'Enter a name for this template.');
+      showPrototypeNotice('Workout name required', 'Enter a name for this workout.');
       return;
     }
     if (draftExercises.length === 0) {
-      showPrototypeNotice('Add an exercise', 'A template needs at least one exercise.');
+      showPrototypeNotice('Add an exercise', 'A workout needs at least one exercise.');
       return;
     }
-    onSave({ id: template.id, name, folder, exercises: draftExercises });
+    onSave({ name, folder, exercises: draftExercises });
   };
 
   return (
     <KeyboardAwareModal
-      key={editorKey}
-      visible={visible}
-      onClose={onClose}
-      onShow={() => resetFromTemplate(template)}
+      visible
+      onClose={pickerOpen ? () => setPickerOpen(false) : () => { void closeEditor(); }}
       cardStyle={styles.editorModalCard}
       contentContainerStyle={styles.editorContent}
+      footer={!pickerOpen ? <View style={styles.twoButtonRow}><PrimaryButton label="Cancel" variant="secondary" onPress={() => { void closeEditor(); }} style={styles.halfButton} /><PrimaryButton label="Save Workout" onPress={submit} disabled={!name.trim() || !draftExercises.length || targetEditor !== null} style={styles.halfButton} /></View> : undefined}
     >
-      <Text style={styles.modalTitle}>Edit Template</Text>
-      <Text style={styles.modalDetail}>
-        Set the planned values and optional RPE or RIR target for every set. The input columns change automatically for each exercise tracking type. Tap a set label to change its set type.
-      </Text>
+      {pickerOpen ? <BuilderExercisePicker exercises={availableDefinitions} onCreateExercise={onCreateExercise} onCancel={() => setPickerOpen(false)} onAdd={addExercisesToTemplate} /> : <>
+      <Text style={styles.modalTitle}>{template ? 'Edit workout' : 'Build a workout'}</Text>
+      <FormField label="Workout name" value={name} onChangeText={setName} placeholder="Upper A" />
+      <Text style={styles.fieldLabel}>Training plan</Text>
+      <View style={styles.selectedChips}>
+        {[{ name: 'Unfiled', value: '' }, ...folders.map((item) => ({ name: item.name, value: item.name }))].map((item) => (
+          <Pressable key={`folder-${item.value}`} accessibilityRole="button" accessibilityState={{ selected: folder === item.value }} onPress={() => setFolder(item.value)} style={[styles.planChip, folder === item.value && styles.planChipSelected]}>
+            <Text style={[styles.planChipLabel, folder === item.value && styles.planChipLabelSelected]}>{item.name}</Text>
+          </Pressable>
+        ))}
+      </View>
+      {folder !== '' && !folders.some((item) => item.name === folder) ? <Text style={styles.workoutDetail}>New plan: {folder}</Text> : null}
+      <FormField label="Or enter a new plan name" value={folder} onChangeText={setFolder} placeholder="Unfiled" />
+      <View style={styles.planSummary}>
+        <View style={styles.planSummaryCopy}><Text style={styles.planCount}>{draftExercises.length} exercises</Text><Text style={styles.workoutDetail}>{plannedSets} planned sets</Text></View>
+        <Pressable accessibilityRole="button" onPress={() => setPickerOpen(true)} style={styles.planAddButton}><Ionicons name="add" size={19} color={colors.primary} /><Text style={styles.planAddText}>Exercises</Text></Pressable>
+      </View>
+      {!draftExercises.length ? <Text style={styles.emptyFolderText}>Choose any exercises from your library. Set your own reps, weight, effort, and rest for each one before saving.</Text> : <Text style={styles.workoutDetail}>Tap a set label to change its type. Use Targets for rep ranges, effort, and top/back-off sets.</Text>}
 
-      <FormField
-        label="Template name"
-        value={name}
-        onChangeText={setName}
-        placeholder="Upper A"
-      />
-      <FormField
-        label="Folder / split (optional)"
-        value={folder}
-        onChangeText={setFolder}
-        placeholder="Upper / Lower"
-      />
-
+      {draftExercises.filter(exercise => targetsFromPlanNotes(exercise)).length > 1 ? (
+        <PrimaryButton label="Apply targets from all matching plan notes" variant="secondary" onPress={() => {
+          setTargetEditor(null);
+          setDraftExercises(current => current.map(exercise => ({ ...exercise, sets: targetsFromPlanNotes(exercise) ?? exercise.sets })));
+        }} />
+      ) : null}
       {draftExercises.map((exercise, exerciseIndex) => (
         <View key={exercise.id} style={styles.templateExerciseCard}>
           <View style={styles.templateExerciseHeader}>
@@ -1510,6 +1464,7 @@ function TemplateEditorModal({
             />
           ) : null}
 
+          <TextInput accessibilityLabel={`Notes for ${exercise.name}`} placeholder="Exercise cues / notes" placeholderTextColor={colors.textMuted} value={exercise.notes ?? ''} multiline onChangeText={(notes) => setDraftExercises((current) => current.map((item) => item.id === exercise.id ? { ...item, notes } : item))} style={styles.exerciseNoteInput} />
           <View style={styles.templateRestRow}>
             <Text style={styles.templateRestLabel}>Rest after sets</Text>
             <View style={styles.templateRestControls}>
@@ -1533,6 +1488,11 @@ function TemplateEditorModal({
             </View>
           </View>
 
+          {targetsFromPlanNotes(exercise) ? (
+            <PrimaryButton label="Apply targets from plan notes" variant="secondary" onPress={() => {
+              setDraftExercises(current => current.map(item => item.id === exercise.id ? { ...item, sets: targetsFromPlanNotes(item) ?? item.sets } : item));
+            }} />
+          ) : null}
           <View style={styles.templateSetHeader}>
             <Text style={[styles.templateColumnLabel, styles.templateSetNumberColumn]}>SET</Text>
             {getMetricSlots(exercise.exerciseType).map((slot, slotIndex) => (
@@ -1543,15 +1503,16 @@ function TemplateEditorModal({
                 {slot?.label ?? ''}
               </Text>
             ))}
-            <Text style={[styles.templateColumnLabel, styles.templateEffortColumn]}>RPE/RIR</Text>
+            <Text style={[styles.templateColumnLabel, styles.templateEffortColumn]}>TARGETS</Text>
             <Text style={[styles.templateColumnLabel, styles.templateRemoveColumn]}> </Text>
           </View>
 
           {exercise.sets.map((set, index) => (
-            <View key={set.id} style={styles.templateSetRow}>
+            <View key={set.id} style={{ gap: 5 }}>
+            <View style={styles.templateSetRow}>
               <Pressable
                 accessibilityRole="button"
-                accessibilityLabel={`${getSetDisplayName(exercise.sets, index)}. Tap to switch working or warm-up set.`}
+                accessibilityLabel={`${getSetDisplayName(exercise.sets, index)}. Tap to cycle working, warm-up, drop, failure, or AMRAP.`}
                 onPress={() => toggleSetType(exercise.id, set.id)}
                 style={({ pressed }) => [
                   styles.templateSetNumberColumn,
@@ -1574,6 +1535,7 @@ function TemplateEditorModal({
                   <CompactNumberInput
                     key={`${set.id}-${slot.field}`}
                     value={set[slot.field]}
+                    accessibilityLabel={`${exercise.name} set ${index + 1} ${slot.label}`}
                     decimal={slot.decimal}
                     onCommit={(value) => updateSet(exercise.id, set.id, slot.field, value)}
                   />
@@ -1585,38 +1547,14 @@ function TemplateEditorModal({
                 ),
               )}
               <View style={styles.templateEffortColumn}>
-                <Pressable
-                  accessibilityRole="button"
-                  onPress={() => cycleEffort(exercise.id, set.id)}
-                  style={({ pressed }) => [
-                    styles.effortModeButton,
-                    pressed && styles.pressed,
-                  ]}
-                >
-                  <Text style={styles.effortModeLabel}>
-                    {set.rpe !== undefined ? 'RPE' : set.rir !== undefined ? 'RIR' : 'None'}
-                  </Text>
+                <Pressable accessibilityRole="button" accessibilityLabel={`Edit targets for ${exercise.name} set ${index + 1}`} disabled={targetEditor !== null && targetEditor !== set.id} onPress={() => setTargetEditor(targetEditor === set.id ? null : set.id)} style={[styles.effortModeButton, targetEditor !== null && targetEditor !== set.id && styles.disabledControl]}>
+                  <Text style={styles.effortModeLabel}>{targetEditor === set.id ? 'Close' : 'Edit'}</Text>
                 </Pressable>
-                {set.rpe !== undefined ? (
-                  <CompactNumberInput
-                    value={set.rpe}
-                    decimal
-                    narrow
-                    onCommit={(value) => updateSet(exercise.id, set.id, 'rpe', value)}
-                  />
-                ) : set.rir !== undefined ? (
-                  <CompactNumberInput
-                    value={set.rir}
-                    decimal
-                    narrow
-                    onCommit={(value) => updateSet(exercise.id, set.id, 'rir', value)}
-                  />
-                ) : null}
               </View>
               <Pressable
                 accessibilityRole="button"
                 accessibilityLabel={`Remove set ${index + 1}`}
-                onPress={() => removeSetFromExercise(exercise.id, set.id)}
+                onPress={() => { setTargetEditor(null); removeSetFromExercise(exercise.id, set.id); }}
                 disabled={exercise.sets.length <= 1}
                 style={({ pressed }) => [
                   styles.templateRemoveColumn,
@@ -1628,6 +1566,9 @@ function TemplateEditorModal({
                 <Text style={styles.removeSetLabel}>×</Text>
               </Pressable>
             </View>
+              {set.setRole || templateTargets(set) ? <Text style={styles.workoutDetail}>{[set.setRole ? roleLabel(set.setRole) : '', formatTargets(templateTargets(set))].filter(Boolean).join(' · ')}</Text> : null}
+              {targetEditor === set.id ? <SetTargetEditor key={set.id + (set.setType ?? 'normal')} set={set} exerciseType={exercise.exerciseType} onApply={(role, targets) => saveTargets(exercise.id, set.id, role, targets)} onCancel={() => setTargetEditor(null)} /> : null}
+            </View>
           ))}
 
           <PrimaryButton
@@ -1638,90 +1579,28 @@ function TemplateEditorModal({
         </View>
       ))}
 
-      <PrimaryButton
-        label={pickerOpen ? 'Close Exercise Picker' : '+ Add Exercise'}
-        onPress={() => setPickerOpen((current) => !current)}
-        variant="secondary"
-      />
-
-      {pickerOpen ? (
-        <View style={styles.editorPicker}>
-          <TextInput
-            value={query}
-            onChangeText={setQuery}
-            placeholder="Search exercises..."
-            placeholderTextColor={colors.textMuted}
-            style={styles.formInput}
-          />
-          {filteredExercises.map((exercise) => (
-            <Pressable
-              key={exercise.id}
-              accessibilityRole="button"
-              onPress={() => addExerciseToTemplate(exercise)}
-              style={({ pressed }) => [styles.selectionRow, pressed && styles.pressed]}
-            >
-              <View style={styles.workoutCopy}>
-                <Text style={styles.exerciseName}>{exercise.name}</Text>
-                <Text style={styles.workoutDetail}>{exercise.detail} · {exercise.exerciseType}</Text>
-              </View>
-              <Text style={styles.addExerciseLabel}>Add</Text>
-            </Pressable>
-          ))}
-        </View>
-      ) : null}
-
-      <PrimaryButton label="Save Template" onPress={submit} />
-      <PrimaryButton label="Cancel" onPress={onClose} variant="secondary" />
+      {draftExercises.length > 0 ? <PrimaryButton label="+ Add Exercises" onPress={() => setPickerOpen(true)} variant="secondary" /> : <PrimaryButton label="Add Exercises" onPress={() => setPickerOpen(true)} />}
+      </>}
     </KeyboardAwareModal>
   );
 }
 
-function CompactNumberInput({
-  value,
-  onCommit,
-  decimal = false,
-  narrow = false,
-}: {
+function CompactNumberInput({ value, onCommit, decimal = false, narrow = false, accessibilityLabel, maxValue }: {
   value?: number;
   onCommit: (value: number | undefined) => void;
   decimal?: boolean;
   narrow?: boolean;
+  accessibilityLabel: string;
+  maxValue?: number;
 }) {
-  const [text, setText] = useState(value === undefined ? '' : String(value));
+  return <View style={[styles.templateInputColumn, narrow && styles.narrowInputColumn]}>
+    <WorkoutNumberInput value={value} onCommit={onCommit} decimal={decimal} maxValue={maxValue} accessibilityLabel={accessibilityLabel} style={styles.compactInput} />
+  </View>;
+}
 
-  const commit = () => {
-    const normalized = text.trim().replace(',', '.');
-    if (!normalized) {
-      onCommit(undefined);
-      return;
-    }
-    const parsed = decimal ? Number.parseFloat(normalized) : Number.parseInt(normalized, 10);
-    if (!Number.isFinite(parsed) || parsed < 0) {
-      setText(value === undefined ? '' : String(value));
-      return;
-    }
-    onCommit(parsed);
-    setText(String(parsed));
-  };
-
-  return (
-    <View style={[styles.templateInputColumn, narrow && styles.narrowInputColumn]}>
-      <TextInput
-        value={text}
-        onChangeText={setText}
-        onBlur={commit}
-        onSubmitEditing={commit}
-        inputMode={decimal ? 'decimal' : 'numeric'}
-        keyboardType={decimal ? 'decimal-pad' : 'number-pad'}
-        inputAccessoryViewID={NUMERIC_KEYBOARD_ACCESSORY_ID}
-        returnKeyType="done"
-        selectTextOnFocus
-        placeholder="—"
-        placeholderTextColor={colors.textMuted}
-        style={styles.compactInput}
-      />
-    </View>
-  );
+const PLANNED_SET_TYPES = ['normal', 'warmup', 'drop', 'failure', 'amrap'] as const;
+function nextSetType(type: WorkoutSet['setType']) {
+  return PLANNED_SET_TYPES[(PLANNED_SET_TYPES.indexOf(type ?? 'normal') + 1) % PLANNED_SET_TYPES.length];
 }
 
 function normalizeDraftSupersets(exercises: WorkoutExercise[]) {
@@ -1737,19 +1616,16 @@ function normalizeDraftSupersets(exercises: WorkoutExercise[]) {
 }
 
 function getSetLabel(sets: WorkoutSet[], index: number) {
-  const set = sets[index];
-  if ((set.setType ?? 'normal') === 'warmup') return 'W';
-
-  return String(
-    sets
-      .slice(0, index + 1)
-      .filter((candidate) => (candidate.setType ?? 'normal') === 'normal').length,
-  );
+  const type = sets[index].setType ?? 'normal';
+  if (sets[index].setRole === 'top' && type === 'normal') return 'T';
+  if (sets[index].setRole === 'backoff' && type === 'normal') return 'B';
+  if (type !== 'normal') return { warmup: 'W', drop: 'D', failure: 'F', amrap: 'A' }[type];
+  return String(sets.slice(0, index + 1).filter((candidate) => (candidate.setType ?? 'normal') === 'normal').length);
 }
 
 function getSetDisplayName(sets: WorkoutSet[], index: number) {
   const label = getSetLabel(sets, index);
-  return label === 'W' ? 'Warm-up' : `Set ${label}`;
+  return ({ W: 'Warm-up', D: 'Drop', F: 'Failure', A: 'AMRAP', T: 'Top set', B: 'Back-off' } as Record<string, string>)[label] ?? `Set ${label}`;
 }
 
 function formatRestTime(totalSeconds: number) {
@@ -1759,9 +1635,33 @@ function formatRestTime(totalSeconds: number) {
 }
 
 function formatTemplateSet(set: WorkoutSet, exerciseType: ExerciseType) {
-  const effort =
-    set.rpe !== undefined ? ` · RPE ${set.rpe}` : set.rir !== undefined ? ` · RIR ${set.rir}` : '';
-  return `${formatSetMetrics(exerciseType, set)}${effort}`;
+  const targets = formatTargets(templateTargets(set));
+  return [formatSetMetrics(exerciseType, set), targets ? `Target: ${targets}` : ''].filter(Boolean).join(' · ');
+}
+
+function SetTargetEditor({ set, exerciseType, onApply, onCancel }: {
+  set: WorkoutSet; exerciseType: ExerciseType; onApply: (role: SetRole | undefined, targets: SetTargets | undefined) => void; onCancel: () => void;
+}) {
+  const initial = templateTargets(set);
+  const [role, setRole] = useState<SetRole | undefined>(set.setRole);
+  const [reps, setReps] = useState(formatTargetRange(initial?.reps));
+  const [mode, setMode] = useState<'rir' | 'rpe' | 'none'>(initial?.rir ? 'rir' : initial?.rpe !== undefined ? 'rpe' : 'none');
+  const [effort, setEffort] = useState(initial?.rir ? formatTargetRange(initial.rir) : initial?.rpe !== undefined ? String(initial.rpe) : '');
+  const usesReps = exerciseTypeUsesReps(exerciseType);
+  const parsedReps = parseTargetRange(usesReps ? reps : '', 'reps');
+  const parsedEffort = parseTargetRange(mode === 'none' ? '' : effort, mode === 'rpe' ? 'rpe' : 'rir');
+  const valid = parsedReps.valid && parsedEffort.valid;
+  return <View style={styles.targetPanel}>
+    {(set.setType ?? 'normal') === 'normal' ? <View style={styles.targetChoices}>
+      {([undefined, 'top', 'backoff'] as const).map(option => <Pressable key={option ?? 'working'} accessibilityRole="button" accessibilityState={{ selected: role === option }} onPress={() => setRole(option)} style={[styles.targetChoice, role === option && styles.targetChoiceActive]}><Text style={styles.workoutDetail}>{roleLabel(option)}</Text></Pressable>)}
+    </View> : null}
+    {usesReps ? <><Text style={styles.workoutDetail}>Rep target (e.g. 6–8)</Text><TextInput accessibilityLabel="Rep target" value={reps} onChangeText={setReps} placeholder="6-8" placeholderTextColor={colors.textMuted} style={styles.targetInput} /></> : null}
+    <Text style={styles.workoutDetail}>Effort target</Text>
+    <View style={styles.targetChoices}>{(['none', 'rir', 'rpe'] as const).map(option => <Pressable key={option} accessibilityRole="button" accessibilityState={{ selected: mode === option }} onPress={() => { if (mode !== option) setEffort(''); setMode(option); }} style={[styles.targetChoice, mode === option && styles.targetChoiceActive]}><Text style={styles.workoutDetail}>{option === 'none' ? 'None' : option.toUpperCase()}</Text></Pressable>)}</View>
+    {mode !== 'none' ? <TextInput accessibilityLabel={mode === 'rir' ? 'RIR target' : 'RPE target'} value={effort} onChangeText={setEffort} placeholder={mode === 'rir' ? '1-2' : '8'} placeholderTextColor={colors.textMuted} style={styles.targetInput} /> : null}
+    {!valid ? <Text style={{ color: colors.danger }}>Enter an ascending rep range (1–1000) or effort (0–10).</Text> : null}
+    <View style={styles.twoButtonRow}><PrimaryButton label="Cancel" variant="secondary" onPress={onCancel} style={styles.halfButton} /><PrimaryButton label="Apply" disabled={!valid} onPress={() => onApply((set.setType ?? 'normal') === 'normal' ? role : undefined, normalizeSetTargets({ reps: parsedReps.value, rir: mode === 'rir' ? parsedEffort.value : undefined, rpe: mode === 'rpe' ? parsedEffort.value?.[0] : undefined }, usesReps))} style={styles.halfButton} /></View>
+  </View>;
 }
 
 function TypeChoice({
@@ -1808,6 +1708,7 @@ function FormField({
     <View style={styles.fieldGroup}>
       <Text style={styles.fieldLabel}>{label}</Text>
       <TextInput
+        accessibilityLabel={label}
         value={value}
         onChangeText={onChangeText}
         placeholder={placeholder}
@@ -1841,30 +1742,47 @@ function formatSavedWorkoutTime(timestamp: number) {
   return new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric' }).format(new Date(timestamp));
 }
 
-function confirmAction(
-  title: string,
-  message: string,
-  confirmLabel: string,
-  onConfirm: () => void,
-) {
-  if (Platform.OS === 'web') {
-    const confirmFunction = (globalThis as { confirm?: (value: string) => boolean }).confirm;
-    if (confirmFunction?.(`${title}\n\n${message}`)) onConfirm();
-    return;
-  }
-
-  Alert.alert(title, message, [
-    { text: 'Cancel', style: 'cancel' },
-    { text: confirmLabel, style: 'destructive', onPress: onConfirm },
-  ]);
+function confirmAction(title: string, message: string, confirmLabel: string, onConfirm: () => void) {
+  void askConfirmation(title, message, confirmLabel, true).then((confirmed) => {
+    if (confirmed) onConfirm();
+  });
 }
 
 const styles = StyleSheet.create({
+  targetPanel: { padding: 12, gap: 8, borderWidth: 1, borderColor: colors.border, borderRadius: radius.md, backgroundColor: colors.surfaceElevated },
+  targetChoices: { flexDirection: 'row', flexWrap: 'wrap', gap: 6 },
+  targetChoice: { paddingHorizontal: 10, paddingVertical: 9, borderWidth: 1, borderColor: colors.border, borderRadius: radius.sm },
+  targetChoiceActive: { borderColor: colors.primary, backgroundColor: colors.surface },
+  targetInput: { color: colors.text, borderColor: colors.border, borderWidth: 1, borderRadius: radius.sm, padding: 10, backgroundColor: colors.background },
   content: {
     padding: spacing.md,
     paddingBottom: 150,
     gap: spacing.md,
+    width: '100%',
+    maxWidth: 960,
+    alignSelf: 'center',
   },
+  workoutHero: { gap: spacing.sm, padding: spacing.md, backgroundColor: colors.surface, borderRadius: radius.lg, borderWidth: 1, borderColor: colors.border },
+  heroTitle: { color: colors.text, fontSize: 26, fontWeight: '900' },
+  heroSubtitle: { color: colors.textMuted, fontSize: 14, marginBottom: spacing.xs },
+  planFilterRow: { gap: spacing.xs },
+  planChip: { minHeight: 38, justifyContent: 'center', borderRadius: radius.pill, borderWidth: 1, borderColor: colors.border, paddingHorizontal: 12, backgroundColor: colors.surfaceElevated },
+  planChipSelected: { borderColor: colors.primary, backgroundColor: '#203C2C' },
+  planChipLabel: { color: colors.textMuted, fontSize: 13, fontWeight: '700' },
+  planChipLabelSelected: { color: colors.primary },
+  planSummary: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: spacing.sm },
+  planSummaryCopy: { flex: 1, minWidth: 0 },
+  planCount: { color: colors.text, fontSize: 16, fontWeight: '800' },
+  planProgressTrack: { height: 5, backgroundColor: colors.border, borderRadius: radius.pill, overflow: 'hidden' },
+  planProgressFill: { height: '100%', backgroundColor: colors.primary, borderRadius: radius.pill },
+  planAddButton: { flexDirection: 'row', minHeight: 40, alignItems: 'center', gap: 4, paddingHorizontal: spacing.sm, borderColor: colors.border, backgroundColor: colors.surfaceElevated, borderWidth: 1, borderRadius: radius.sm },
+  planAddText: { color: colors.primary, fontSize: 13, fontWeight: '800' },
+  workoutNameRow: { flexDirection: 'row', alignItems: 'center', gap: 5, flexWrap: 'wrap' },
+  selectedChips: { flexDirection: 'row', flexWrap: 'wrap', gap: spacing.xs },
+  selectedChip: { padding: spacing.sm, backgroundColor: '#203C2C', borderRadius: radius.sm, borderColor: colors.primary, borderWidth: 1 },
+  selectedChipText: { color: colors.primary, fontSize: 13, fontWeight: '700' },
+  exerciseNoteInput: { minHeight: 40, padding: spacing.sm, color: colors.text, backgroundColor: colors.background, borderWidth: 1, borderColor: colors.border, borderRadius: radius.sm, fontSize: 14 },
+
   search: {
     minHeight: 48,
     color: colors.text,
@@ -1900,12 +1818,6 @@ const styles = StyleSheet.create({
     fontSize: 13,
     marginTop: 3,
     lineHeight: 18,
-  },
-  previewHint: {
-    color: colors.primary,
-    fontSize: 11,
-    fontWeight: '800',
-    marginTop: 4,
   },
   manageButton: {
     width: 40,
@@ -1984,7 +1896,8 @@ const styles = StyleSheet.create({
     lineHeight: 20,
   },
   exerciseList: {
-    maxHeight: 280,
+    maxHeight: 360,
+    flexShrink: 1,
   },
   previewExercise: {
     paddingVertical: spacing.sm,
@@ -2136,15 +2049,11 @@ const styles = StyleSheet.create({
     lineHeight: 20,
     marginTop: 4,
   },
-  editorModalCard: {
-    maxWidth: 620,
-  },
-  editorContent: {
-    paddingBottom: spacing.xl,
-  },
+  editorModalCard: { maxWidth: 720 },
+  editorContent: { paddingHorizontal: spacing.sm, paddingBottom: spacing.lg },
   templateExerciseCard: {
     gap: spacing.sm,
-    padding: spacing.md,
+    padding: spacing.sm,
     borderRadius: radius.md,
     borderColor: colors.border,
     borderWidth: 1,
@@ -2153,6 +2062,7 @@ const styles = StyleSheet.create({
   templateSupersetBadge: { alignSelf: 'flex-start', color: colors.primary, backgroundColor: colors.surfaceElevated, borderColor: colors.primary, borderWidth: 1, borderRadius: radius.pill, paddingHorizontal: 8, paddingVertical: 3, fontSize: 9, fontWeight: '900', marginBottom: 4 },
   templateExerciseHeader: {
     flexDirection: 'row',
+    flexWrap: 'wrap',
     alignItems: 'center',
     gap: spacing.sm,
   },
@@ -2216,14 +2126,16 @@ const styles = StyleSheet.create({
     width: 36,
   },
   templateInputColumn: {
-    width: 58,
+    minWidth: 0,
+    flex: 1,
   },
   narrowInputColumn: {
-    width: 48,
+    minWidth: 32,
+    flex: 1,
   },
   templateEffortColumn: {
-    minWidth: 104,
-    flex: 1,
+    width: 85,
+    flexShrink: 0,
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
@@ -2269,10 +2181,10 @@ const styles = StyleSheet.create({
   },
   effortModeButton: {
     minHeight: 34,
-    minWidth: 48,
+    minWidth: 37,
     alignItems: 'center',
     justifyContent: 'center',
-    paddingHorizontal: 6,
+    paddingHorizontal: 3,
     borderRadius: radius.sm,
     borderColor: colors.border,
     borderWidth: 1,
@@ -2369,6 +2281,7 @@ const styles = StyleSheet.create({
   },
   halfButton: {
     flex: 1,
+    minWidth: 0,
   },
   smallModalCard: {
     maxWidth: 420,

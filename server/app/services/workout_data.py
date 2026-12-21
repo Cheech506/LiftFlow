@@ -286,6 +286,12 @@ class WorkoutDataService:
                 **base_values(row, data),
             ))
 
+        # These models carry raw foreign-key UUIDs, not ORM relationships.
+        # Flush each parent layer before inserting its children. All flushes
+        # remain inside replace_snapshot's single transaction, so any failure
+        # rolls back the entire snapshot and revision.
+        await self.session.flush()
+
         for row, data in parsed["workout_templates"]:
             record_id = uuid4()
             template_ids[row.app_id] = record_id
@@ -298,6 +304,8 @@ class WorkoutDataService:
                 archived=bool(data.get("archived", False)),
                 **base_values(row, data),
             ))
+
+        await self.session.flush()
 
         for row, data in parsed["workout_sessions"]:
             record_id = uuid4()
@@ -319,6 +327,8 @@ class WorkoutDataService:
                 **base_values(row, data),
             ))
 
+        await self.session.flush()
+
         for row, data in parsed["workout_exercises"]:
             record_id = uuid4()
             exercise_ids[row.row_key] = record_id
@@ -339,6 +349,8 @@ class WorkoutDataService:
                 superset_key=optional_string(data, "supersetId"),
                 **base_values(row, data),
             ))
+
+        await self.session.flush()
 
         for row, data in parsed["workout_sets"]:
             self.session.add(WorkoutSet(

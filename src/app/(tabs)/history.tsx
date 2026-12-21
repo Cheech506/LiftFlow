@@ -1,3 +1,4 @@
+import { formatTargets, roleLabel } from '@/lib/setTargets';
 import { useLocalSearchParams, useRouter } from 'expo-router';
 import { useEffect, useMemo, useState } from 'react';
 import {
@@ -653,7 +654,8 @@ function WorkoutDetailModal({ workout, onClose, onEdit, onRepeat, onSaveTemplate
                         <Text style={[styles.setDetailLabel, (set.setType ?? 'normal') !== 'normal' && styles.specialSetDetailLabel]}>{setLabel(exercise.sets, index)}</Text>
                         <View style={styles.setDetailRight}>
                           <Text style={styles.setDetailValue}>{formatSetMetrics(exercise.exerciseType, set)} {set.completed ? '✓' : ''}</Text>
-                          <Text style={styles.setDetailMeta}>{setTypeName(set.setType)} · {effortLabel(set)}</Text>
+                          <Text style={styles.setDetailMeta}>{set.setRole && (set.setType ?? 'normal') === 'normal' ? roleLabel(set.setRole) : setTypeName(set.setType)} · {effortLabel(set)}</Text>
+                          {formatTargets(set.targets) ? <Text style={styles.setDetailMeta}>Target: {formatTargets(set.targets)}</Text> : null}
                         </View>
                       </View>
                     ))}
@@ -779,7 +781,7 @@ function ManualWorkoutModal({ visible, exercises, onClose, onSave }: { visible: 
           {exercise.sets.map((set, setIndex) => (
             <View key={set.id} style={styles.editSetCard}>
               <View style={styles.rowBetween}>
-                <Pressable onPress={() => updateSet(exercise.id, set.id, { setType: nextSetType(set.setType) })} style={styles.typePill}>
+                <Pressable onPress={() => updateSet(exercise.id, set.id, { setType: nextSetType(set.setType), setRole: undefined })} style={styles.typePill}>
                   <Text style={styles.typePillText}>{setTypeName(set.setType)} · {setIndex + 1}</Text>
                 </Pressable>
                 <Pressable disabled={exercise.sets.length <= 1} onPress={() => setDraftExercises((current) => current.map((item) => item.id !== exercise.id ? item : { ...item, sets: item.sets.filter((candidate) => candidate.id !== set.id) }))} style={[styles.deletedActionButton, exercise.sets.length <= 1 && styles.disabledControl]}>
@@ -965,7 +967,7 @@ function WorkoutEditorModal({ workout, exercises, onClose, onSave }: {
                 />
                 {exercise.sets.map((set, setIndex) => (
                   <View key={set.id} style={styles.editSetCard}>
-                    <Pressable onPress={() => updateSet(exerciseIndex, setIndex, { setType: nextSetType(set.setType) })} style={styles.typePill}>
+                    <Pressable onPress={() => updateSet(exerciseIndex, setIndex, { setType: nextSetType(set.setType), setRole: undefined })} style={styles.typePill}>
                       <Text style={styles.typePillText}>{setTypeName(set.setType)}</Text>
                     </Pressable>
                     {getMetricSlots(exercise.exerciseType).map((slot, slotIndex) =>

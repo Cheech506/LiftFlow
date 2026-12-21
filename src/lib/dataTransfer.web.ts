@@ -18,7 +18,8 @@ export async function pickTextFile(_mimeTypes: string[] = []) {
   return new Promise<string | null>((resolve, reject) => {
     const input = document.createElement('input');
     input.type = 'file';
-    input.accept = '.json,application/json,text/plain';
+    input.accept = [...new Set([..._mimeTypes, ...(_mimeTypes.some((type) => type.includes('csv')) ? ['.csv'] : ['.json'])])].join(',');
+    input.addEventListener('cancel', () => resolve(null), { once: true });
     input.onchange = () => {
       const file = input.files?.[0];
       if (!file) {

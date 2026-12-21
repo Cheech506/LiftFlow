@@ -1,18 +1,37 @@
 import 'react-native-gesture-handler';
 
-import { Stack } from 'expo-router';
+import Ionicons from '@expo/vector-icons/Ionicons';
+import { Stack, useRouter } from 'expo-router';
 import { StatusBar } from 'expo-status-bar';
-import { ActivityIndicator, StyleSheet, Text, View } from 'react-native';
+import { ActivityIndicator, Pressable, StyleSheet, Text, View } from 'react-native';
 
 import { colors } from '@/constants/theme';
 import { ActiveWorkoutProvider } from '@/context/ActiveWorkoutContext';
 import { ServerConnectionProvider, useServerConnection } from '@/context/ServerConnectionContext';
+import { leaveSettings } from '@/lib/settingsNavigation';
 
 export default function RootLayout() {
   return (
     <ServerConnectionProvider>
       <AppNavigator />
     </ServerConnectionProvider>
+  );
+}
+
+function SettingsBackButton() {
+  const router = useRouter();
+  return (
+    <Pressable
+      accessibilityRole="button"
+      accessibilityLabel="Back"
+      accessibilityHint="Return to LiftFlow"
+      onPress={() => leaveSettings(router)}
+      hitSlop={4}
+      style={({ pressed }) => [styles.settingsBackButton, pressed && styles.backPressed]}
+    >
+      <Ionicons name="chevron-back" size={23} color={colors.primary} />
+      <Text style={styles.backLabel}>Back</Text>
+    </Pressable>
   );
 }
 
@@ -49,6 +68,8 @@ function AppNavigator() {
             options={{
               title: 'Settings',
               presentation: 'card',
+              headerBackVisible: false,
+              headerLeft: () => <SettingsBackButton />,
             }}
           />
           <Stack.Screen
@@ -66,6 +87,20 @@ function AppNavigator() {
 }
 
 const styles = StyleSheet.create({
+  settingsBackButton: {
+    minHeight: 44,
+    minWidth: 72,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 2,
+    paddingRight: 6,
+  },
+  backLabel: {
+    color: colors.primary,
+    fontSize: 16,
+    fontWeight: '600',
+  },
+  backPressed: { opacity: 0.65 },
   loading: {
     flex: 1,
     alignItems: 'center',
