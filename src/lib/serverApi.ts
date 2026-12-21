@@ -212,14 +212,14 @@ export function getServerDataSummary(serverUrl: string, accessToken: string) {
 }
 
 export function getServerSnapshot(serverUrl: string, accessToken: string) {
-  return requestJson<ServerSnapshot>(serverUrl, '/api/v1/data/snapshot', { accessToken });
+  return requestJson<ServerSnapshot>(serverUrl, '/api/v1/data/snapshot', { accessToken, timeoutMs: 120_000 });
 }
 
 export function replaceServerSnapshot(
   serverUrl: string,
   accessToken: string,
   projection: NormalizedProjection,
-  baseRevision?: number,
+  baseRevision: number,
 ) {
   return requestJson<ServerSnapshotWriteResult>(serverUrl, '/api/v1/data/snapshot', {
     method: 'PUT',
@@ -227,10 +227,10 @@ export function replaceServerSnapshot(
     body: {
       storageVersion: STORAGE_VERSION,
       projectionHash: projectionIdentity(projection),
-      ...(baseRevision === undefined ? {} : { baseRevision }),
+      baseRevision,
       tables: projection,
     },
-    timeoutMs: 30_000,
+    timeoutMs: 120_000,
   });
 }
 
@@ -257,6 +257,9 @@ async function requestJson<T>(serverUrl: string, path: string, options: RequestO
       const code = detail && typeof detail.code === 'string' ? detail.code : 'server_request_failed';
       throw new ServerApiError(message, response.status, code);
     }
+    if (!isRecord(payload)) {
+      throw new ServerApiError('The server returned an invalid API response. Check the server URL.', response.status, 'invalid_api_response');
+    }
     return payload as T;
   } catch (error) {
     if (error instanceof ServerApiError) throw error;
@@ -275,11 +278,11 @@ async function requestJson<T>(serverUrl: string, path: string, options: RequestO
 
 async function readJson(response: Response): Promise<unknown> {
   const text = await response.text();
-  if (!text) return {};
+  if (!text) return null;
   try {
     return JSON.parse(text) as unknown;
   } catch {
-    return {};
+    return null;
   }
 }
 

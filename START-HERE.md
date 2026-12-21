@@ -1,39 +1,24 @@
-# Start Here
+# Start Here — LF-037
 
-LiftFlow now contains an installed Expo development client and the LF-036 self-hosted data server. Each Docker installation supports exactly one owner and one owner-scoped workout dataset.
+LiftFlow keeps its existing iPhone/Android screens and workout functionality, with a shared FastAPI/PostgreSQL backend, Docker-hosted web app, and offline device caches.
 
-## Mobile app
+Follow [docs/LF037-BACKEND-CONSOLIDATION.md](docs/LF037-BACKEND-CONSOLIDATION.md) in order for code validation, preserving your current PostgreSQL volume, private Tailscale serving, and linking your data. **Do not initialize an empty server from a new browser if your real workout history is on your phone.**
+
+Quick local development (in the existing repository):
 
 ```bash
-cd LiftFlow
-nvm use
 npm ci
 npm run check
-npm run prebuild:clean -- --platform ios
-npm run ios
-```
-
-LF-036 changes only TypeScript server contracts and the Docker backend. If the LF-035 development client is already installed, do not prebuild or reinstall it. Use the installed LiftFlow app or an iOS/Android simulator; do not switch Metro to Expo Go.
-
-## Self-hosted server
-
-Install Docker Desktop or another Docker Compose-compatible runtime, then run:
-
-```bash
-cd LiftFlow
-cp .env.example .env
+npm run web:build
+# Preserve your existing .env; use a unique password for a fresh install.
+test -f .env || cp .env.example .env
 docker compose up --build -d --wait
-curl http://localhost:8080/api/v1/health
-curl http://localhost:8080/api/v1/auth/status
+npm run server:verify
 ```
 
-The API documentation is at `http://localhost:8080/docs`. In the simulator, enter `http://127.0.0.1:8080`, then create the server's one owner account or sign in if setup is already complete.
-
-Alembic revision `0003_workout_data` creates relational PostgreSQL tables plus protected snapshot endpoints. It does not migrate workouts by itself. The simulator's local SQLite data stays unchanged and usable offline until LF-037 performs the guarded initial migration.
-
-## Before continuing
-
-- Follow `docs/V0.7-DEV-BUILD-CHECKLIST.md` for the installed mobile app.
-- Follow `docs/LF035-SINGLE-OWNER-CHECKLIST.md` for Docker, owner setup, and simulator testing.
-- Follow `docs/LF036-WORKOUT-DATA-CHECKLIST.md` for the relational migration and protected API checks.
-- Never commit `.env`, Apple signing credentials, generated `ios`/`android` projects, or database contents.
+- Browser: http://127.0.0.1:8082
+- Simulator API: http://127.0.0.1:8080
+- iPhone and remote browser: use the private Tailscale HTTPS address printed by Serve.
+- Existing development client: `npm start`; no new native dependencies were added.
+- Standalone device build: create a signed release/preview build after validating on the development client.
+- Never commit .env, Apple signing information, generated native projects, or database contents.

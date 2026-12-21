@@ -106,6 +106,11 @@ class WorkoutDataService:
         self.settings = settings
 
     async def summary(self, owner_id: UUID) -> DataSummaryResponse:
+        # Hold a shared owner lock so all rows and the revision are read from the
+        # same committed snapshot, even while another device is publishing.
+        await self.session.execute(
+            select(OwnerAccount.id).where(OwnerAccount.id == owner_id).with_for_update(read=True),
+        )
         state = await self.session.get(OwnerDataState, owner_id)
         if state is None:
             return DataSummaryResponse(
@@ -129,6 +134,11 @@ class WorkoutDataService:
         )
 
     async def load_snapshot(self, owner_id: UUID) -> SnapshotResponse:
+        # Hold a shared owner lock so all rows and the revision are read from the
+        # same committed snapshot, even while another device is publishing.
+        await self.session.execute(
+            select(OwnerAccount.id).where(OwnerAccount.id == owner_id).with_for_update(read=True),
+        )
         state = await self.session.get(OwnerDataState, owner_id)
         if state is None:
             raise data_error(
@@ -171,6 +181,13 @@ class WorkoutDataService:
                 f"Snapshot content hashes to {calculated_hash}, not {request.projection_hash}.",
             )
 
+        if request.base_revision is None:
+            raise data_error(
+                "base_revision_required",
+                "Read the server revision before replacing a snapshot.",
+                status.HTTP_428_PRECONDITION_REQUIRED,
+            )
+
         async with self.session.begin():
             await self.session.execute(
                 select(OwnerAccount.id).where(OwnerAccount.id == owner_id).with_for_update(),
@@ -180,7 +197,7 @@ class WorkoutDataService:
             )
             state = state_result.scalar_one_or_none()
             current_revision = state.revision if state else 0
-            if request.base_revision is not None and request.base_revision != current_revision:
+            if request.base_revision != current_revision:
                 raise data_error(
                     "snapshot_revision_conflict",
                     f"Server data is at revision {current_revision}; refresh before replacing it.",
@@ -207,16 +224,18 @@ class WorkoutDataService:
                 state.row_count = request.tables.row_count
                 state.updated_at = datetime.now(timezone.utc)
 
-        await self.session.refresh(state)
-        return SnapshotWriteResponse(
-            owner_id=owner_id,
-            revision=state.revision,
-            storage_version=state.storage_version,
-            projection_hash=state.projection_hash,
-            updated_at=state.updated_at,
-            row_count=state.row_count,
-            counts=counts_for_tables(request.tables),
-        )
+            await self.session.flush()
+            await self.session.refresh(state)
+            response = SnapshotWriteResponse(
+                owner_id=owner_id,
+                revision=state.revision,
+                storage_version=state.storage_version,
+                projection_hash=state.projection_hash,
+                updated_at=state.updated_at,
+                row_count=state.row_count,
+                counts=counts_for_tables(request.tables),
+            )
+        return response
 
     async def _delete_owner_rows(self, owner_id: UUID) -> None:
         for model in (

@@ -1,4 +1,4 @@
-import { Alert, Platform, Pressable, ScrollView, StyleSheet, Switch, Text, View } from 'react-native';
+import { Platform, Pressable, ScrollView, StyleSheet, Switch, Text, View } from 'react-native';
 import { useState } from 'react';
 import Constants, { ExecutionEnvironment } from 'expo-constants';
 import { useRouter } from 'expo-router';
@@ -10,6 +10,7 @@ import { useServerConnection } from '@/context/ServerConnectionContext';
 import { pickTextFile, shareTextFile } from '@/lib/dataTransfer';
 import { buildLiftFlowBackup, buildWorkoutHistoryCsv, exportFileStamp } from '@/lib/exportData';
 import { requestRestTimerAlertPermission } from '@/lib/restTimerAlerts';
+import { confirmAction, showMessage } from '@/lib/settingsDialogs';
 import {
   buildProgressRecalculationPlan,
   countImportedStrongWorkouts,
@@ -33,6 +34,8 @@ export default function SettingsScreen() {
   } = useServerConnection();
   const {
     persistenceStatus,
+    syncState,
+    sync,
     lastSavedAt,
     exercises,
     templates,
@@ -56,7 +59,7 @@ export default function SettingsScreen() {
     ?? null;
   const isExpoGo = Constants.executionEnvironment === ExecutionEnvironment.StoreClient;
   const buildEnvironment = Platform.OS === 'web'
-    ? 'Web development build'
+    ? 'Web application'
     : isExpoGo
       ? 'Expo Go compatibility session'
       : Constants.executionEnvironment === ExecutionEnvironment.Standalone
@@ -75,7 +78,7 @@ export default function SettingsScreen() {
     try {
       await action();
     } catch (error) {
-      Alert.alert(`${label} failed`, error instanceof Error ? error.message : 'LiftFlow could not complete this action.');
+      showMessage(`${label} failed`, error instanceof Error ? error.message : 'LiftFlow could not complete this action.');
     } finally {
       setBusyAction(null);
     }
@@ -83,7 +86,7 @@ export default function SettingsScreen() {
 
   const exportCsv = () => runAction('CSV export', async () => {
     if (completedWorkouts.length === 0) {
-      Alert.alert('Nothing to export', 'Finish at least one workout before exporting workout history.');
+      showMessage('Nothing to export', 'Finish at least one workout before exporting workout history.');
       return;
     }
     const filename = `LiftFlow-history-${exportFileStamp()}.csv`;
@@ -99,32 +102,25 @@ export default function SettingsScreen() {
     const text = await pickTextFile(['application/json', 'text/plain']);
     if (!text) return;
     const parsed = parseLiftFlowBackup(text);
-    Alert.alert(
+    const confirmed = await confirmAction(
       'Restore this LiftFlow backup?',
       `This backup contains ${parsed.exercises.length} exercises, ${parsed.templates.length} templates, and ${parsed.completedWorkouts.length} completed workouts. Your current state will be saved as an automatic safety snapshot first.`,
-      [
-        { text: 'Cancel', style: 'cancel' },
-        {
-          text: 'Restore',
-          style: 'destructive',
-          onPress: () => {
-            void restoreState({
-              exercises: parsed.exercises,
-              folders: parsed.folders,
-              templates: parsed.templates,
-              activeWorkout: parsed.activeWorkout,
-              incompleteWorkouts: parsed.incompleteWorkouts,
-              completedWorkouts: parsed.completedWorkouts,
-              deletedWorkouts: parsed.deletedWorkouts,
-              restTimerSettings: parsed.restTimerSettings,
-              preferences: parsed.preferences,
-            })
-              .then(() => Alert.alert('Backup restored', 'LiftFlow restored the backup successfully.'))
-              .catch((error: unknown) => Alert.alert('Restore failed', error instanceof Error ? error.message : 'The backup could not be restored.'));
-          },
-        },
-      ],
+      'Restore',
+      true,
     );
+    if (!confirmed) return;
+    await restoreState({
+      exercises: parsed.exercises,
+      folders: parsed.folders,
+      templates: parsed.templates,
+      activeWorkout: parsed.activeWorkout,
+      incompleteWorkouts: parsed.incompleteWorkouts,
+      completedWorkouts: parsed.completedWorkouts,
+      deletedWorkouts: parsed.deletedWorkouts,
+      restTimerSettings: parsed.restTimerSettings,
+      preferences: parsed.preferences,
+    });
+    showMessage('Backup restored', 'LiftFlow restored the backup successfully.');
   });
 
 
@@ -144,7 +140,7 @@ export default function SettingsScreen() {
       const reason = preview.duplicateWorkouts > 0
         ? `LiftFlow found ${preview.duplicateWorkouts} workout${preview.duplicateWorkouts === 1 ? '' : 's'}, but all of them already exist in History.`
         : 'LiftFlow could not find any valid workout sets in this file.';
-      Alert.alert('Nothing new to import', reason);
+      showMessage('Nothing new to import', reason);
       return;
     }
 
@@ -164,7 +160,7 @@ export default function SettingsScreen() {
       'application/json',
     );
     await restoreState(plan.nextState);
-    Alert.alert(
+    showMessage(
       'Strong import complete',
       `${preview.workoutsReady} workouts were imported. ${preview.exercisesToCreate} exercises were created, ${preview.duplicateWorkouts} duplicates were skipped, and ${preview.invalidRows} invalid row${preview.invalidRows === 1 ? '' : 's'} were skipped. You can roll this import back from Settings.`,
     );
@@ -174,7 +170,7 @@ export default function SettingsScreen() {
     const snapshot = getStateSnapshot();
     const plan = buildStrongRollback(snapshot);
     if (!plan) {
-      Alert.alert('No Strong import found', 'There is no Strong import available to roll back.');
+      showMessage('No Strong import found', 'There is no Strong import available to roll back.');
       return;
     }
     const retainedText = plan.exercisesRetained > 0
@@ -194,7 +190,7 @@ export default function SettingsScreen() {
       'application/json',
     );
     await restoreState(plan.nextState);
-    Alert.alert('Strong import rolled back', `${plan.workoutsRemoved} workouts were removed successfully.`);
+    showMessage('Strong import rolled back', `${plan.workoutsRemoved} workouts were removed successfully.`);
   });
 
   const recalculateProgress = () => runAction('Progress recalculation', async () => {
@@ -203,7 +199,7 @@ export default function SettingsScreen() {
     const unmatchedText = plan.unmatchedExerciseNames.length > 0
       ? ` ${plan.unmatchedExerciseNames.length} unmatched exercise name${plan.unmatchedExerciseNames.length === 1 ? '' : 's'} remain visible in History but could not be linked to an exercise page.`
       : '';
-    Alert.alert(
+    showMessage(
       'Progress and PRs rebuilt',
       `LiftFlow scanned ${plan.workoutsScanned} workouts and rebuilt charts for ${plan.exercisesWithHistory} exercises from ${plan.qualifyingSets} qualifying working sets. ${plan.recordEvents} historical record events were verified.${plan.linksRepaired > 0 ? ` ${plan.linksRepaired} missing exercise link${plan.linksRepaired === 1 ? '' : 's'} were repaired.` : ''}${unmatchedText}`,
     );
@@ -213,6 +209,16 @@ export default function SettingsScreen() {
     await checkConnection();
   });
 
+  const initializeServer = () => runAction('Initialize server', async () => {
+    if (await confirmAction('Initialize empty server?', `Upload this device’s ${completedWorkouts.length} completed workouts, ${templates.length} templates, and all other workout data to PostgreSQL? A local safety backup is saved first. Existing server data cannot be replaced by this action.`, 'Initialize')) {
+      await sync('initialize');
+    }
+  });
+  const useServerData = () => runAction('Use server data', async () => {
+    if (await confirmAction('Replace this device’s local copy?', 'Download the server copy. Unsynchronized local edits will be replaced; export your local JSON backup first if you want to keep them. An automatic safety backup is also saved.', 'Use server data', true)) {
+      await sync('download');
+    }
+  });
   const signOutFromServer = () => runAction('Server sign out', async () => {
     const confirmed = await confirmAction(
       'Sign out from this server?',
@@ -231,7 +237,7 @@ export default function SettingsScreen() {
     }
     const granted = await requestRestTimerAlertPermission();
     if (!granted) {
-      Alert.alert('Notifications not enabled', 'Allow LiftFlow notifications in iPhone or Android settings to receive rest alerts while the app is locked.');
+      showMessage('Notifications not enabled', 'Allow LiftFlow notifications in iPhone or Android settings to receive rest alerts while the app is locked.');
       return;
     }
     updateRestTimerSettings({ notificationsEnabled: true });
@@ -278,6 +284,20 @@ export default function SettingsScreen() {
             onPress={verifyServerConnection}
             disabled={Boolean(busyAction)}
           />
+          <SettingsRow
+            label={`Data sync: ${syncState.status}`}
+            detail={`${syncState.detail}${syncState.revision === undefined ? '' : ` (revision ${syncState.revision})`}`}
+          />
+          <SettingsRow label="Sync now" detail="Check for updates and send queued local changes" onPress={() => runAction('Sync', () => sync())} disabled={Boolean(busyAction) || syncState.status === 'syncing'} />
+          {syncState.status === 'initialize' ? (
+            <SettingsRow label="Initialize server from this device" detail="Only available when the server is empty" onPress={initializeServer} disabled={Boolean(busyAction)} />
+          ) : null}
+          {['choose', 'conflict'].includes(syncState.status) ? (
+            <>
+              <SettingsRow label="Export local safety backup" detail="Keep a copy of workouts on this device before resolving" onPress={exportBackup} disabled={Boolean(busyAction)} />
+              <SettingsRow label="Use server data" detail="Replace only this device’s local copy with PostgreSQL data" onPress={useServerData} disabled={Boolean(busyAction)} />
+            </>
+          ) : null}
           <SettingsRow
             label={busyAction === 'Server sign out' ? 'Signing out…' : 'Sign out from this server'}
             detail="Keeps all current workout data stored locally"
@@ -475,19 +495,6 @@ function SettingsRow({ label, detail, onPress, disabled = false }: { label: stri
   );
 }
 
-
-function confirmAction(title: string, message: string, confirmLabel: string, destructive = false) {
-  return new Promise<boolean>((resolve) => {
-    Alert.alert(title, message, [
-      { text: 'Cancel', style: 'cancel', onPress: () => resolve(false) },
-      {
-        text: confirmLabel,
-        style: destructive ? 'destructive' : 'default',
-        onPress: () => resolve(true),
-      },
-    ], { cancelable: true, onDismiss: () => resolve(false) });
-  });
-}
 
 function formatImportTime(timestamp: number) {
   if (!timestamp) return 'previously';

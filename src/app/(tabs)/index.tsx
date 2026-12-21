@@ -28,6 +28,7 @@ export default function HomeScreen() {
     incompleteWorkouts,
     preferences,
     persistenceStatus,
+    syncState,
   } = useActiveWorkout();
 
   const beginWorkout = (name: string, templateId?: string) => {
@@ -98,7 +99,10 @@ export default function HomeScreen() {
             ? '↻ Saving locally…'
             : persistenceStatus === 'error'
               ? '! Local save issue'
-              : '✓ Local data ready'}
+              : syncState.status === 'synced' ? '✓ Server synchronized'
+                : syncState.status === 'syncing' ? '↻ Synchronizing'
+                  : syncState.status === 'conflict' ? '! Sync conflict — see Settings'
+                    : '✓ Local data ready · ' + (syncState.status === 'offline' ? 'offline' : 'sync: ' + syncState.status)}
         </Text>
       </View>
 

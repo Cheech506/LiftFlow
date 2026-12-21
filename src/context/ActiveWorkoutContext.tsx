@@ -31,6 +31,8 @@ import {
 } from '@/lib/restTimerAlerts';
 import { applyPreviousPerformance } from '@/lib/previousPerformance';
 import { createUuid } from '@/lib/ids';
+import { useSnapshotSync, type SyncAction, type SyncState } from '@/context/useSnapshotSync';
+import { snapshotHash } from '@/lib/snapshotSync';
 import { loadLiftFlowState, saveLiftFlowSafetyBackup, saveLiftFlowState } from '@/storage/liftflowStorage';
 
 export type WorkoutSetType = 'normal' | 'warmup' | 'drop' | 'failure' | 'amrap';
@@ -202,6 +204,8 @@ type ActiveWorkoutContextValue = {
   completedSetCount: number;
   totalSetCount: number;
   persistenceStatus: PersistenceStatus;
+  syncState: SyncState;
+  sync: (action?: SyncAction) => Promise<void>;
   lastSavedAt: number | null;
   restTimerSettings: RestTimerSettings;
   preferences: AppPreferences;
@@ -540,6 +544,7 @@ export function ActiveWorkoutProvider({ children }: PropsWithChildren) {
   const [restTimerSettings, setRestTimerSettings] = useState<RestTimerSettings>(DEFAULT_REST_TIMER_SETTINGS);
   const [preferences, setPreferences] = useState<AppPreferences>(DEFAULT_PREFERENCES);
   const [isHydrated, setIsHydrated] = useState(false);
+  const [hydrationFailed, setHydrationFailed] = useState(false);
   const [persistenceStatus, setPersistenceStatus] = useState<PersistenceStatus>('loading');
   const [lastSavedAt, setLastSavedAt] = useState<number | null>(null);
   const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -574,7 +579,7 @@ export function ActiveWorkoutProvider({ children }: PropsWithChildren) {
         setLastSavedAt(Date.now());
       } catch (error) {
         console.error('Unable to load LiftFlow local data.', error);
-        if (!cancelled) setPersistenceStatus('error');
+        if (!cancelled) { setPersistenceStatus('error'); setHydrationFailed(true); }
       } finally {
         if (!cancelled) setIsHydrated(true);
       }
@@ -608,7 +613,7 @@ export function ActiveWorkoutProvider({ children }: PropsWithChildren) {
   }, [restTimerSettings.vibrationEnabled, workout?.restTimerEndsAt]);
 
   useEffect(() => {
-    if (!isHydrated) return;
+    if (!isHydrated || hydrationFailed) return;
     if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
     if (skipNextAutomaticSaveRef.current) {
       skipNextAutomaticSaveRef.current = false;
@@ -625,25 +630,48 @@ export function ActiveWorkoutProvider({ children }: PropsWithChildren) {
         });
     }, 150);
     return () => { if (saveTimerRef.current) clearTimeout(saveTimerRef.current); };
-  }, [completedWorkouts, deletedWorkouts, exercises, folders, incompleteWorkouts, isHydrated, preferences, restTimerSettings, templates, workout]);
+  }, [completedWorkouts, deletedWorkouts, exercises, folders, incompleteWorkouts, isHydrated, hydrationFailed, preferences, restTimerSettings, templates, workout]);
 
-  useEffect(() => {
-    latestSnapshotRef.current = {
-      exercises,
-      folders,
-      templates,
-      activeWorkout: workout,
-      incompleteWorkouts,
-      completedWorkouts,
-      deletedWorkouts,
-      restTimerSettings,
-      preferences,
-    };
-  }, [completedWorkouts, deletedWorkouts, exercises, folders, incompleteWorkouts, preferences, restTimerSettings, templates, workout]);
+  const syncSnapshot = useMemo<LiftFlowStateSnapshot>(() => ({
+    exercises, folders, templates, activeWorkout: workout, incompleteWorkouts,
+    completedWorkouts, deletedWorkouts, restTimerSettings, preferences,
+  }), [exercises, folders, templates, workout, incompleteWorkouts, completedWorkouts, deletedWorkouts, restTimerSettings, preferences]);
+  latestSnapshotRef.current = syncSnapshot;
+
+  const applyRemote = useCallback(async (
+    snapshot: LiftFlowStateSnapshot, expectedHash: string, stillCurrent: () => boolean,
+  ) => {
+    const before = latestSnapshotRef.current;
+    if (!before || !stillCurrent() || snapshotHash(before) !== expectedHash) return false;
+    await saveLiftFlowSafetyBackup(before);
+    // Do not overwrite an edit made while the network or backup operation was pending.
+    if (!stillCurrent() || !latestSnapshotRef.current || snapshotHash(latestSnapshotRef.current) !== expectedHash) return false;
+    if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
+    restTimerGenerationRef.current += 1;
+    void cancelRestTimerAlert(restNotificationIdRef.current);
+    restNotificationIdRef.current = undefined;
+    const safe = { ...snapshot, activeWorkout: snapshot.activeWorkout ? { ...snapshot.activeWorkout, restTimerNotificationId: undefined } : null };
+    // Queue this save before any subsequent local edits and publish the state in
+    // one React batch; subsequent edits will be persisted by the normal effect.
+    const saving = saveLiftFlowState(safe);
+    latestSnapshotRef.current = safe;
+    setExercises(safe.exercises);
+    setFolders(safe.folders);
+    setTemplates(safe.templates);
+    setWorkout(safe.activeWorkout);
+    setIncompleteWorkouts(safe.incompleteWorkouts);
+    setCompletedWorkouts(safe.completedWorkouts);
+    setDeletedWorkouts(safe.deletedWorkouts);
+    setRestTimerSettings(safe.restTimerSettings);
+    setPreferences(safe.preferences);
+    await saving;
+    return true;
+  }, []);
+  const { syncState, sync } = useSnapshotSync(syncSnapshot, isHydrated && !hydrationFailed, applyRemote);
 
   useEffect(() => {
     const subscription = AppState.addEventListener('change', (nextState) => {
-      if (nextState === 'active' || !isHydrated || !latestSnapshotRef.current) return;
+      if (nextState === 'active' || !isHydrated || hydrationFailed || !latestSnapshotRef.current) return;
       if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
       setPersistenceStatus('saving');
       void saveLiftFlowState(latestSnapshotRef.current)
@@ -654,7 +682,7 @@ export function ActiveWorkoutProvider({ children }: PropsWithChildren) {
         });
     });
     return () => subscription.remove();
-  }, [isHydrated]);
+  }, [isHydrated, hydrationFailed]);
 
   const createExercise = useCallback((input: CreateExerciseInput) => {
     const trimmedName = input.name.trim();
@@ -1435,7 +1463,7 @@ export function ActiveWorkoutProvider({ children }: PropsWithChildren) {
   }, [workout]);
 
   const value = useMemo<ActiveWorkoutContextValue>(() => ({
-    workout, exercises, folders, templates, incompleteWorkouts, completedWorkouts, deletedWorkouts, completedSetCount, totalSetCount, persistenceStatus, lastSavedAt, restTimerSettings, preferences,
+    workout, exercises, folders, templates, incompleteWorkouts, completedWorkouts, deletedWorkouts, completedSetCount, totalSetCount, persistenceStatus, syncState, sync, lastSavedAt, restTimerSettings, preferences,
     createExercise, updateExercise, setExerciseArchived, toggleExerciseFavorite, deleteExercise, getExerciseUsage,
     createFolder, renameFolder, deleteFolder, moveFolder, setFolderArchived,
     createTemplate, updateTemplate, duplicateTemplate, moveTemplate, moveTemplateToFolder, setTemplateArchived, deleteTemplate, startWorkout, toggleSet, setSetType, toggleSetType,
@@ -1445,7 +1473,7 @@ export function ActiveWorkoutProvider({ children }: PropsWithChildren) {
     deleteCompletedWorkout, restoreDeletedWorkout, permanentlyDeleteWorkout, repeatCompletedWorkout, saveCompletedWorkoutAsTemplate,
     getStateSnapshot, restoreState,
   }), [
-    workout, exercises, folders, templates, incompleteWorkouts, completedWorkouts, deletedWorkouts, completedSetCount, totalSetCount, persistenceStatus, lastSavedAt, restTimerSettings, preferences,
+    workout, exercises, folders, templates, incompleteWorkouts, completedWorkouts, deletedWorkouts, completedSetCount, totalSetCount, persistenceStatus, syncState, sync, lastSavedAt, restTimerSettings, preferences,
     createExercise, updateExercise, setExerciseArchived, toggleExerciseFavorite, deleteExercise, getExerciseUsage,
     createFolder, renameFolder, deleteFolder, moveFolder, setFolderArchived,
     createTemplate, updateTemplate, duplicateTemplate, moveTemplate, moveTemplateToFolder, setTemplateArchived, deleteTemplate, startWorkout, toggleSet, setSetType, toggleSetType,

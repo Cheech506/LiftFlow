@@ -25,7 +25,7 @@ async def server_info(
         capabilities=ServerCapabilities(
             authentication=True,
             backup_import=True,
-            sync=False,
-            web_app=False,
+            sync=True,
+            web_app=True,
         ),
     )

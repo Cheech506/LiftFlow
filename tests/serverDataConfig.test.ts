@@ -38,7 +38,7 @@ test('protects versioned snapshot summary, read, and transactional replace route
   assert.match(service, /storage_version_mismatch/);
 });
 
-test('declares client contracts without enabling continuous sync early', () => {
+test('declares client contracts with revision-guarded continuous sync', () => {
   const api = read('src/lib/serverApi.ts');
   const serverInfo = read('server/app/api/routes/server_info.py');
 
@@ -46,5 +46,5 @@ test('declares client contracts without enabling continuous sync early', () => {
   assert.match(api, /getServerSnapshot/);
   assert.match(api, /replaceServerSnapshot/);
   assert.match(serverInfo, /backup_import=True/);
-  assert.match(serverInfo, /sync=False/);
+  assert.match(serverInfo, /sync=True/);
 });

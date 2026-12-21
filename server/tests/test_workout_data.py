@@ -307,3 +307,18 @@ async def test_snapshot_rejects_a_projection_hash_that_does_not_match_rows() -> 
 
     assert error.value.status_code == 422
     assert error.value.detail["code"] == "projection_hash_mismatch"
+
+
+async def test_snapshot_requires_a_base_revision_even_for_initialization() -> None:
+    tables = snapshot_tables()
+    service = WorkoutDataService(
+        session=None,  # type: ignore[arg-type]
+        settings=Settings(_env_file=None, environment="test", postgres_password="test-password"),
+    )
+    request = SnapshotWriteRequest(
+        storage_version=12, projection_hash=projection_hash_for_tables(tables), tables=tables,
+    )
+    with pytest.raises(HTTPException) as error:
+        await service.replace_snapshot(OWNER_ID, request)
+    assert error.value.status_code == 428
+    assert error.value.detail["code"] == "base_revision_required"

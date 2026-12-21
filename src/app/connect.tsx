@@ -22,7 +22,8 @@ type ScreenStep = 'server' | 'setup' | 'login';
 export default function ConnectScreen() {
   const { discover, setup, login, lastConnectionError } = useServerConnection();
   const [step, setStep] = useState<ScreenStep>('server');
-  const [serverInput, setServerInput] = useState('http://127.0.0.1:8080');
+  const [serverInput, setServerInput] = useState(Platform.OS === 'web' && process.env.EXPO_PUBLIC_LIFTFLOW_HOSTED_WEB === '1' && typeof window !== 'undefined'
+    ? window.location.origin : process.env.EXPO_PUBLIC_LIFTFLOW_SERVER_URL || 'http://127.0.0.1:8080');
   const [discovery, setDiscovery] = useState<ServerDiscovery | null>(null);
   const [serverName, setServerName] = useState('LiftFlow');
   const [displayName, setDisplayName] = useState('');
@@ -132,7 +133,7 @@ export default function ConnectScreen() {
                 />
                 <Text style={styles.hint}>
                   Simulator on this Mac: http://127.0.0.1:8080{`\n`}
-                  Physical phone: use the Docker computer’s LAN address.
+                  iPhone: enter your private Tailscale HTTPS address.
                 </Text>
               </SectionCard>
             ) : null}
@@ -190,7 +191,7 @@ export default function ConnectScreen() {
             <View style={styles.safetyBox}>
               <Text style={styles.safetyTitle}>Your current workouts stay safe</Text>
               <Text style={styles.safetyText}>
-                LF-035 only connects and authenticates this app. It does not upload, replace, or delete local workout data.
+                Connect first, then open Settings to initialize or download shared workout data. Local data is retained until you explicitly choose a server copy.
               </Text>
             </View>
           </View>

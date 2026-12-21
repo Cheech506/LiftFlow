@@ -16,7 +16,7 @@ async def test_server_info_exposes_a_stable_connection_contract(
     assert response.json() == {
         "serverId": str(TEST_SERVER_ID),
         "name": "LiftFlow Test",
-        "serverVersion": "0.3.0",
+        "serverVersion": "0.4.0",
         "apiVersion": "v1",
         "minimumClientVersion": "0.7.0",
         "storageVersion": 12,
@@ -24,8 +24,8 @@ async def test_server_info_exposes_a_stable_connection_contract(
         "capabilities": {
             "authentication": True,
             "backupImport": True,
-            "sync": False,
-            "webApp": False,
+            "sync": True,
+            "webApp": True,
         },
     }
 
@@ -35,7 +35,7 @@ async def test_openapi_contains_only_versioned_public_foundation_routes(
 ) -> None:
     document = (await client.get("/openapi.json")).json()
 
-    assert document["info"]["version"] == "0.3.0"
+    assert document["info"]["version"] == "0.4.0"
     assert "/api/v1/health" in document["paths"]
     assert "/api/v1/health/live" in document["paths"]
     assert "/api/v1/server-info" in document["paths"]
